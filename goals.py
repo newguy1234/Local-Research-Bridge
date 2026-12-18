@@ -487,7 +487,9 @@ class Runner:
             del LIVE[gid][:-300]
         opts = {"code": True, "tools": True, "approval": "auto", "unattended": True, "project": g["project"], "level": "standard",
                 "think": False, "max_minutes": max_minutes, "max_steps": max_steps, "switch_after_min": max(5, max_minutes / 2),
-                "_goal": gid, "preload": True, "cmd_cap_s": cmd_cap_s}  # a blocking command may not eat the round: long runs go to start_job
+                "_goal": gid, "preload": True, "cmd_cap_s": cmd_cap_s, "all_tools": True}
+        if g.get("lit_due") and PHASE.get(gid) != "plan":
+            LITGATE[gid] = opts["lit_gate"] = {"reads": 0, "kg": 0}  # a blocking command may not eat the round: long runs go to start_job
         try:
             out = self.app.chat({"model": model or g["model"], "chat_id": f"goal-{gid}", "messages": [{"role": "user", "content": prompt}], "options": opts}, emit)
         finally:  # nothing the round started in its terminal or Python session outlives it (long runs belong in start_job)
@@ -763,10 +765,41 @@ Return JSON: {{"checks": [{{"id": "C1", "pass": true or false, "evidence": "exac
             g = load(gid)
             inbox, g["inbox"] = g["inbox"], []
             job_result = g.pop("job_result", "")
+            if "tried" not in g:  # goals from before the attempt ledger: rebuild it from the critic's round notes
+                import re as _re
+                hist = {h["round"]: h for h in g.get("history", [])}
+                g["tried"] = []
+                for n in g.get("notes", []):
+                    m = _re.match(r"\(r(\d+)\) (.*)", n, _re.S)
+                    if m:
+                        h = hist.get(int(m[1]), {})
+                        v = "win" if h.get("passed") else "suspect" if h.get("suspect") else {"good": "win", "some": "partial"}.get(h.get("progress"), "loss")
+                        g["tried"].append({"r": int(m[1]), "what": m[2][:300], "result": "", "passed": h.get("passed", []), "suspect": h.get("suspect", False), "verdict": v})
+            if "no_improve" not in g:  # goals from before the literature-review rule: count the streak from the history
+                s = 0
+                for h in g.get("history", []):
+                    s = 0 if (h.get("passed") or h.get("progress") == "good") else s + 1
+                g["no_improve"], g["lit_due"] = (0, True) if s >= 3 else (s, False)
+                if g["lit_due"]:
+                    journal(gid, f"## Literature review due ({s} rounds without improvement)")
             g["status"] = "running"
             save(g)
         left = ((datetime.fromisoformat(g["deadline"]) - datetime.now()).total_seconds() / 60) if g.get("deadline") else 10**6
         checks = "\n".join(f"- [{'PASSES' if c['status'] == 'met' else 'open'}] {c['id']}: {c['text']} — the app runs `{c['verify']}`; passes if {c['pass_if']}" for c in g["checks"])
+        tried = "\n".join(f"- r{x['r']} [{x['verdict'].upper()}] {x['what']}" + (f" -> {x['result']}" if x.get("result") else "")
+                           for x in g.get("tried", [])[-40:]) or "(nothing yet)"
+        try:
+            import kg as _kg
+            ktree = "\n".join(_kg.tree(r, 4, 10, 3500) for r in (g.get("kg_roots") or [])) or "(no tree for this goal yet)"
+        except Exception as e:  # noqa: BLE001
+            ktree = f"(knowledge tree unavailable: {e})"
+        lit = ("LITERATURE REVIEW FIRST (the user's rule: 3 rounds without improvement): before any new code this round, "
+               "search_papers in the library, then discover_papers with at least 3 different queries about the open check's "
+               "problem, fetch_pdf and paper_reader on the 2-4 most relevant papers (method and results), library_add each one, "
+               "and list in your report the ideas you take from them with paper ids. For every paper: kg_add a paper node and its "
+               "methods and claims (with the numbers it reports) under the right subfield (parent=...), adding a subfield if none "
+               "fits. Coding tools stay locked until you have read 3 papers (paper_reader/read_paper) and made 3 kg_add calls. "
+               "Then pick the most promising untried branch of the tree and try it.\n\n") if g.get("lit_due") else ""
         brief = f"""You are the WORKER in a long autonomous project, round {r}. A skeptical critic sees your tool outputs and code
 changes, and the APP runs the checks itself; only that counts.
 
@@ -784,7 +817,14 @@ CRITIC'S OBJECTIONS FROM THE LAST ROUND (answer each: fix it, or show output pro
 {('NEW INSTRUCTIONS FROM THE USER (these come first):' + chr(10) + chr(10).join('- ' + x for x in inbox)) if inbox else ''}
 {('RESULT OF THE JOB YOU WAITED FOR:' + chr(10) + job_result) if job_result else ''}
 
-THIS ROUND: {g['next']}
+KNOWLEDGE TREE (field > subfield > method/claim/paper > our measured results; kg_tree to see more, kg_add with parent= to grow it):
+{ktree}
+
+ALREADY TRIED (never repeat one of these, and never repeat its mistake; change something real such as the model, features,
+data or inputs, or build on a win; say in your report how this round differs):
+{tried}
+
+{lit}THIS ROUND: {g['next']}
 
 Rules:
 - Make real progress on an open check: write code (write_file/edit_file) and RUN it (run_command); read the output.
@@ -795,6 +835,8 @@ Rules:
   your code changes for this, and a faked result can never pass: the app runs the real check itself.
 - Never claim something works or give a number you did not see in a tool output this round; mark others [UNVERIFIED].
   Cite only papers you read here (paper id).
+- Knowledge tree: after a measured result, kg_add a result node (label with the number) with parent = the method it tested.
+  Choose what to try from the tree: a method backed by strong claims that has no result of ours yet.
 - Papers, when they help: before trying a new method, or after an idea failed, check the paper library (search_papers),
   then find new ones (discover_papers, several queries), download open PDFs (fetch_pdf), read the parts that matter
   (paper_reader: outline, then the method and results tables) and save each paper you read with library_add
@@ -863,6 +905,8 @@ Return JSON:
  "unsupported": ["claims or numbers in the report that no output shows, or 'ready to run' without a run"],
  "objections": ["what is wrong or missing, as instructions the worker must answer next round"],
  "progress": "none" | "some" | "good",
+ "attempt": "what the worker tried this round, in one line: the method and its key settings (e.g. char TF-IDF 2-5 + LR C=0.5 on Task B)",
+ "outcome": "its measured result in one line, with the number an output shows (e.g. check: +1.62, better in 23/30), or 'no result (why)'",
  "summary": "two sentences: what this round really established (with evidence) and what failed",
  "next": "the single most useful next step"}}""")
         suspect = c.get("integrity") == "suspect" or bool(restored)
@@ -888,7 +932,22 @@ Return JSON:
             g["next"] = str(c.get("next") or g["next"])
             if c.get("summary"):
                 g["notes"] = (g["notes"] + [f"(r{r}) {c['summary']}"])[-24:]
+            # user (2026-12-18): "make sure you don't repeat mistakes": every attempt and its outcome stays in the brief
+            g["tried"] = (g.get("tried", []) + [{"r": r, "what": str(c.get("attempt") or c.get("summary") or "")[:300],
+                          "result": str(c.get("outcome") or "")[:300], "passed": [x for x, _ in passed], "suspect": suspect,
+                          "verdict": "win" if passed else "suspect" if suspect else {"good": "win", "some": "partial"}.get(progress, "loss")}])[-200:]
             g["no_progress"] = 0 if progress != "none" else g["no_progress"] + 1
+            # user rule (2026-12-18): "if no improvement over 3 rounds do literature review again". Improvement = a check
+            # newly passes or the critic rates the round "good" ("some" does not count).
+            gate = LITGATE.pop(gid, None) or {"reads": 0, "kg": 0}
+            reads = gate["reads"]
+            if g.get("lit_due") and gate["reads"] >= 3 and gate["kg"] >= 3:
+                g["lit_due"] = False
+                journal(gid, f"- literature review done in round {r} ({reads} paper reads/saves)")
+            g["no_improve"] = 0 if (passed or progress == "good") else g.get("no_improve", 0) + 1
+            if g["no_improve"] >= 3 and not g.get("lit_due"):
+                g["lit_due"], g["no_improve"] = True, 0
+                journal(gid, f"## Literature review due (3 rounds without improvement, after round {r})")
             for cp in c.get("check_problems") or []:
                 if isinstance(cp, dict) and cp.get("id") in [x["id"] for x in g["checks"] if x["status"] != "met"]:
                     g.setdefault("check_doubts", {})[cp["id"]] = g.get("check_doubts", {}).get(cp["id"], 0) + 1
@@ -1153,7 +1212,7 @@ def approve(gid, checks, protect, plan=None):
         if not cs:
             raise ValueError("at least one check with a command is needed")
         g["checks"] = [{"id": f"C{i + 1}", "text": c["text"].strip(), "verify": c["verify"].strip(), "pass_if": str(c.get("pass_if") or "exit code 0").strip(),
-                        "status": "open", "evidence": ""} for i, c in enumerate(cs)]
+                        "status": "open", "evidence": "", **({"timeout_min": int(c["timeout_min"])} if c.get("timeout_min") else {})} for i, c in enumerate(cs)]
         g["protect"] = [str(p).strip().lstrip("./\\") for p in protect if str(p).strip()]
         g["plan"] = [str(p) for p in (plan if plan is not None else (g.get("proposal") or {}).get("plan") or [])]
         g["next"] = g["plan"][0] if g["plan"] else "Start on the first check."
@@ -1167,7 +1226,9 @@ def approve(gid, checks, protect, plan=None):
     return g
 
 
-SETTABLE = {"model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
+LITGATE = {}  # per goal: paper reads and knowledge-tree adds in the current round (literature review gate)
+
+SETTABLE = {"kg_roots": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()], "model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
 
 
 def edit_goal(gid, goal=None, checks=None, protect=None, env=None, settings=None):

@@ -197,6 +197,8 @@ def made_by_app(env):
 
 def env_vars(env):
     e = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+    e.setdefault("HF_HUB_DISABLE_XET", "1")  # Hugging Face downloads stall on Xet on this machine; plain HTTP resumes
+    e.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
     if env:
         e["VIRTUAL_ENV"] = env
         e["PATH"] = str(Path(env) / "Scripts") + os.pathsep + e.get("PATH", "")
@@ -274,6 +276,31 @@ class _Proc:
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.p.pid)], capture_output=True, creationflags=CREATE_NO_WINDOW)
 
 
+
+def ps_compat(cmd):
+    """Models write bash-style `A && B` / `A || B`; Windows PowerShell 5.1 rejects both. Rewrite them, outside quotes,
+    to `A; if ($?) { B }` / `A; if (-not $?) { B }`."""
+    parts, ops, cur, q, i = [], [], "", None, 0
+    while i < len(cmd):
+        c = cmd[i]
+        if q:
+            q = None if c == q else q
+        elif c in "'\"":
+            q = c
+        elif cmd.startswith("&&", i) or cmd.startswith("||", i):
+            parts.append(cur); ops.append(cmd[i:i + 2]); cur = ""; i += 2
+            continue
+        cur += c
+        i += 1
+    parts.append(cur)
+    if not ops:
+        return cmd
+    out = parts[-1].strip()
+    for part, op in zip(reversed(parts[:-1]), reversed(ops)):
+        out = f"{part.strip()}; if ({'$?' if op == '&&' else '-not $?'}) {{ {out} }}"
+    return out
+
+
 class Shell(_Proc):
     """A PowerShell that keeps its folder and variables between commands."""
     def __init__(self, cwd, env):
@@ -287,7 +314,7 @@ class Shell(_Proc):
     def run(self, cmd, timeout):
         if not self.busy:
             ps1 = self.dir / f"cmd_{self.p.pid}.ps1"
-            ps1.write_text(cmd, encoding="utf-8-sig")
+            ps1.write_text(ps_compat(cmd), encoding="utf-8-sig")
             line = (f"$global:LASTEXITCODE = 0; $__e = $null; try {{ . '{ps1}' 2>&1 | Out-String -Stream -Width 300 }} "
                     f"catch {{ $__e = $_; Write-Output ($_ | Out-String) }} finally {{ Write-Output \"{self.sent} $(if ($__e) {{ 1 }} else {{ $global:LASTEXITCODE }}) $((Get-Location).Path)\" }}\n")
             self.p.stdin.write(line.encode("utf-8"))

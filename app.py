@@ -223,6 +223,16 @@ def run_tool(name, args, opts):
     a = args or {}
     emit = opts.get("_emit") or (lambda ev: None)
     try:
+        gate = opts.get("lit_gate")
+        if gate is not None:
+            if name in ("paper_reader", "read_paper"):
+                gate["reads"] += 1
+            elif name == "kg_add":
+                gate["kg"] += 1
+            elif (name in ("write_file", "edit_file", "run_command", "start_job") or name in workbench.TOOL_NAMES) and (gate["reads"] < 3 or gate["kg"] < 3):
+                return (f"Locked: literature review first (user rule). So far {gate['reads']} of 3 papers read (paper_reader or "
+                        f"read_paper) and {gate['kg']} of 3 kg_add calls. Use search_papers / discover_papers, read the best "
+                        "papers, and kg_add what they show under the right subfield; then code is unlocked.")
         if name == "restart_app":
             subprocess.Popen([sys.executable, str(HERE / "app.py")], cwd=str(HERE), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                              stdout=open(HERE / "bridge.log", "a"), stderr=subprocess.STDOUT, env=dict(os.environ, BRIDGE_RESTART="1"))
@@ -248,6 +258,9 @@ def run_tool(name, args, opts):
                 ok, why = guard.command_ok(a["command"])
                 if not ok:
                     return "Refused: " + why
+                if opts.get("unattended") and re.search(r"\bgit\s+(commit|push|add|reset|checkout|switch|clean|rebase|merge|stash|rm|restore|tag|branch\s+-[dD])\b", a["command"]):
+                    return ("Refused: unattended runs never change git (no add, commit, push, reset, checkout...). The user commits. "
+                            "Read-only git (status, diff, log, show) is fine.")
                 if opts.get("unattended") and needs_ok(opts, "command", a["command"]):
                     return "Refused: this command needs approval and this job runs unattended."
                 env_dir = workbench.env_for(opts.get("_session") or "default", proj) if proj else ""
@@ -256,7 +269,7 @@ def run_tool(name, args, opts):
                     return "Refused (unattended run): " + inst
                 if (inst or needs_ok(opts, "command", a["command"])) and not ask_approval(emit, "command", cwd + "> " + a["command"] + ("\n\n" + inst if inst else "")):
                     return "The user declined this command."
-                r = subprocess.run(["powershell", "-NoProfile", "-Command", a["command"]], cwd=cwd, capture_output=True, env=workbench.env_vars(env_dir),
+                r = subprocess.run(["powershell", "-NoProfile", "-Command", workbench.ps_compat(a["command"])], cwd=cwd, capture_output=True, env=workbench.env_vars(env_dir),
                                    text=True, encoding="utf-8", errors="replace", timeout=min(int(a.get("timeout_s") or 600), int(opts.get("cmd_cap_s") or 10**6)), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 return "exit code " + str(r.returncode) + "\n" + (r.stdout + r.stderr)[-6000:]
             p = Path(a["path"])

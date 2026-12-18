@@ -333,7 +333,7 @@ document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { docum
 function say(html, cls='a') { const d = document.createElement('div'); d.className = cls; d.innerHTML = html; logw.appendChild(d); log.scrollTop = log.scrollHeight; return d; }
 
 async function status() {
-  const s = await (await fetch('/api/status')).json();
+  let s; try { s = await (await fetch('/api/status')).json(); } catch (e) { $('hdr').textContent = 'app restarting…'; setTimeout(status, 5000); return; }
   models = s.models.map(m => m.name); if (models.length && !models.includes(S.model)) { S.model = models[0]; localStorage.lrb = JSON.stringify(S); } foot();
   $('hdr').textContent = s.ollama_error ? 'Ollama not reachable' : `${s.models.length} models · GPU free ${(s.free_gpu_mb/1024).toFixed(1)} GB` + (s.loaded.length ? ' · loaded: ' + s.loaded.map(m => m.name + (m.gpu?' (GPU)':' (CPU)')).join(', ') : '');
   $('mOut').innerHTML = (s.ollama_error ? `<div class="err">${esc(s.ollama_error)}</div>` : '') + s.models.map(m => `<div class="card"><span class="ti">${esc(m.name)}</span> <span class="k">${m.gb} GB</span> ${s.loaded.find(x=>x.name===m.name) ? '<span class="tag">loaded</span>' : ''} <button class="b" style="float:right" onclick="S.model='${m.name}';save();say('model set to ${m.name}','meta')">Use</button></div>`).join('');
@@ -822,7 +822,7 @@ async function gLoad() {
   $('gProj').innerHTML = Object.keys(ps).map(n => `<option ${n===S.project?'selected':''}>${esc(n)}</option>`).join('');
   const opt = sel => models.map(m => `<option ${m===sel?'selected':''}>${esc(m)}</option>`).join('');
   $('gModel').innerHTML = opt(S.model); $('gCritic').innerHTML = opt(S.model);
-  const d = await (await fetch('/api/goals')).json();
+  let d; try { d = await (await fetch('/api/goals')).json(); } catch (e) { setTimeout(gLoad, 5000); return; }
   $('gOver').innerHTML = '<option value="auto">auto (fastest small model)</option>' + (d.overseers||[]).map(o => `<option value="${esc(o.model)}">${esc(o.label)}</option>`).join('');
   $('gList').innerHTML = ((d.goals||[]).map(g => `<div class="row" style="cursor:pointer" onclick="gOpen('${g.id}')"><b style="width:130px">${esc(g.status)}</b>
     <span style="flex:1">${esc(g.goal.slice(0,140))}</span><span class="k">round ${g.round} · ${g.met}/${g.checks} checks · ${esc(g.model)}</span></div>`).join('') || '<div class="k">No goals yet.</div>')
@@ -859,17 +859,45 @@ function gRounds(hist) {
   const col = h => h.suspect ? '#e66' : h.passed.length ? '#6c9' : h.progress==='good' ? '#9d7' : h.progress==='some' ? '#db6' : '#777';
   return '<div class="grounds">' + (hist||[]).map(h => `<span style="background:${col(h)}" title="round ${h.round} · ${esc(h.t)} · ${esc(h.model)} · ${h.calls} tool calls · progress ${h.progress}${h.suspect?' · INTEGRITY SUSPECT':''}${h.passed.length?' · passed '+h.passed.join(','):''}">${h.round}</span>`).join('') + '</div>';
 }
+function gTree(g) {
+  // win/loss tree: one node per attempt; a new branch starts at each strategy change (introspection) or model handover
+  const T = g.tried || []; if (!T.length) return '';
+  const C = {win:'#3a9d5d', partial:'#d9a63a', loss:'#888', suspect:'#d65a5a'};
+  const hist = Object.fromEntries((g.history||[]).map(h => [h.round, h]));
+  const turns = new Set((g.notes||[]).map(n => (n.match(/^\(introspection after round (\d+)\)/)||[])[1]).filter(Boolean).map(Number));
+  let br = 0, prevModel = null; const rows = [];
+  for (const x of T) {
+    const m = (hist[x.r]||{}).model;
+    if (rows.length && (turns.has(x.r - 1) || (m && prevModel && m !== prevModel))) br++;
+    prevModel = m || prevModel; rows.push({...x, br, model: m});
+  }
+  const W = 26, H = 30, X0 = 14, maxBr = Math.max(...rows.map(r => r.br));
+  const tx = X0 + (maxBr + 1) * W + 8, height = rows.length * H + 10;
+  let s = `<svg width="100%" height="${height}" style="font:12px sans-serif">`;
+  rows.forEach((r, i) => {
+    const x = X0 + r.br * W, y = 15 + i * H;
+    if (i) { const p = rows[i-1], px = X0 + p.br * W, py = 15 + (i-1) * H;
+      s += `<path d="M${px},${py} C${px},${py+H/2} ${x},${y-H/2} ${x},${y}" stroke="#bbb" fill="none"/>`; }
+    s += `<circle cx="${x}" cy="${y}" r="8" fill="${C[r.verdict]||'#888'}"><title>${esc(r.verdict)}</title></circle>`;
+    s += `<text x="${tx}" y="${y+4}"><tspan font-weight="bold" fill="${C[r.verdict]||'#888'}">r${r.r} ${r.verdict.toUpperCase()}</tspan> `
+       + `<tspan fill="currentColor">${esc((r.what||'').slice(0,110))}</tspan>${r.result?` <tspan fill="#888">→ ${esc(r.result.slice(0,80))}</tspan>`:''}`
+       + `<title>${esc((r.model||'') + ' · ' + (r.what||'') + (r.result ? ' → ' + r.result : ''))}</title></text>`;
+  });
+  const n = v => rows.filter(r => r.verdict === v).length;
+  return `<h3>Wins and losses <span class="k">${n('win')} won · ${n('partial')} partial · ${n('loss')} lost · ${n('suspect')} suspect · each branch is a new strategy or worker</span></h3>` + s + '</svg>';
+}
 let gEditing = null;
 async function gOpen(id) {
   gCur = id; clearTimeout(gTimer);
-  const r = await fetch('/api/goal?id=' + id); if (!r.ok) return;
+  let r; try { r = await fetch('/api/goal?id=' + id); } catch (e) { gTimer = setTimeout(() => gOpen(id), 5000); return; }  // app restarting: try again
+  if (!r.ok) return;
   const d = await r.json(), g = d.goal;
   if (gEditing && (gEditing === id || gEditing === 'edit:' + id) && document.getElementById('gChecks')) return;  // keep your edits in an open form
   gData = d;
   gEditing = g.status === 'awaiting_approval' ? id : null;
   const active = ['planning','running','waiting_job','queued'].includes(g.status);
   let h = `<h3>${esc(g.status)} · round ${g.round} · worker ${esc(g.model)} · critic ${esc(g.critic_model)} · overseer ${esc(g.overseer_model||'rules only')}${g.deadline?' · until '+esc(g.deadline.replace('T',' ')):' · no time limit'}</h3>
-    <div class="k" style="margin-bottom:4px">${esc(g.goal)}</div>` + gGraph(d.node) + gRounds(g.history) +
+    <div class="k" style="margin-bottom:4px">${esc(g.goal)}</div>` + gGraph(d.node) + gRounds(g.history) + gTree(g) +
     `<div class="row">${active?`<button class="b" onclick="gCtl('pause')">Pause</button> <button class="b" onclick="gCtl('stop')">Stop</button>`:`<button class="b" onclick="gCtl('resume')">Resume</button>`}
      <input id="gSay" type="text" placeholder="instruction for the worker (read at its next step)" style="flex:1"><button class="b" onclick="gSay()">Send</button>
      <button class="b" onclick="gEditOpen()">Edit</button> <button class="b" onclick="gDelete()">Delete</button></div>

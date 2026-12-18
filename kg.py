@@ -129,10 +129,14 @@ def import_atlas(g, collection_id=""):
 TOOLS = [
     {"type": "function", "function": {"name": "kg_add", "description": "Add facts to the knowledge graph: nodes (label, type such as paper/concept/method/dataset/metric/person/project/claim) and edges (src label or id, rel, dst, evidence = paper id or file). Only add facts you have a source for.",
      "parameters": {"type": "object", "properties": {
-         "nodes": {"type": "array", "items": {"type": "object", "properties": {"label": {"type": "string"}, "type": {"type": "string"}, "notes": {"type": "string"}}, "required": ["label"]}},
+         "nodes": {"type": "array", "items": {"type": "object", "properties": {"label": {"type": "string"}, "type": {"type": "string", "description": "field, subfield, method, claim, paper, result, dataset, metric"}, "notes": {"type": "string", "description": "numbers and details, with the paper id"}, "parent": {"type": "string", "description": "the field/subfield/method this belongs under (label or id): builds the knowledge tree"}, "evidence": {"type": "string"}}, "required": ["label"]}},
          "edges": {"type": "array", "items": {"type": "object", "properties": {"src": {"type": "string"}, "rel": {"type": "string"}, "dst": {"type": "string"}, "evidence": {"type": "string"}}, "required": ["src", "rel", "dst"]}}}}}},
     {"type": "function", "function": {"name": "kg_query", "description": "Look up nodes in the knowledge graph by text and return them with their neighbours and edge evidence.",
      "parameters": {"type": "object", "properties": {"text": {"type": "string"}, "depth": {"type": "integer"}}, "required": ["text"]}}},
+    {"type": "function", "function": {"name": "kg_tree", "description": "Show the knowledge tree under a field or subfield (field > subfield > method/claim/paper > our results), with evidence. Read it before planning; attach new nodes with kg_add parent=...",
+     "parameters": {"type": "object", "properties": {"root": {"type": "string", "description": "a field/subfield label or id; default the AI-text forensics tree"}, "depth": {"type": "integer"}}}}},
+    {"type": "function", "function": {"name": "kg_place", "description": "Classify an existing node into the knowledge tree (the closest field/subfield, or a new subfield if none fits; a result goes under its method). kg_add already does this for nodes added without parent.",
+     "parameters": {"type": "object", "properties": {"node": {"type": "string", "description": "label or id"}}, "required": ["node"]}}},
     {"type": "function", "function": {"name": "kg_import_atlas", "description": "Import a Paper Atlas collection's graph (papers, topics, citations) into the knowledge graph.",
      "parameters": {"type": "object", "properties": {"collection_id": {"type": "string"}}, "required": ["collection_id"]}}},
 ]
@@ -148,12 +152,219 @@ def _resolve(x, type_="concept"):
 def run(name, a, atlas=None):
     if name == "kg_add":
         ids = [add_node(n["label"], n.get("type") or "concept", n.get("notes", ""), source="model") for n in a.get("nodes") or []]
+        placed = []
+        for nid, n in zip(ids, a.get("nodes") or []):
+            if n.get("parent"):
+                add_edge(nid, _resolve(n["parent"], "field"), "belongs_to", n.get("evidence", ""), "model")
+            elif (n.get("type") or "concept") not in ("field", "project", "person"):
+                placed.append(place(nid))  # the tree classifier puts it under the best branch
         for e in a.get("edges") or []:
             add_edge(_resolve(e["src"]), _resolve(e["dst"]), e["rel"], e.get("evidence", ""), "model")
-        return {"added_nodes": ids, "added_edges": len(a.get("edges") or []), **stats()}
+        return {"added_nodes": ids, "added_edges": len(a.get("edges") or []), "placed": placed, **stats()}
     if name == "kg_query":
         hits = find(a["text"], 5)
         return [neighbors(h["id"], int(a.get("depth") or 1)) for h in hits] or "No matching nodes."
+    if name == "kg_place":
+        return place(_resolve(a["node"]))
+    if name == "kg_tree":
+        return tree(_resolve(a["root"], "field") if a.get("root") else "field:ai-text-forensics", int(a.get("depth") or 5))
     if name == "kg_import_atlas":
         return import_atlas(atlas.graph(a["collection_id"], 200), a["collection_id"])
     raise KeyError(name)
+
+
+TREE_REL = ("belongs_to", "subfield_of")
+
+
+def tree(root, max_depth=5, max_children=14, max_chars=6000):
+    """Render the hierarchy under root: children are nodes with a belongs_to/subfield_of edge into a node, and results a
+    method was tested in (tested_in_project). Each line: type, label, notes, evidence."""
+    with _con() as c:
+        node = {r["id"]: dict(r) for r in c.execute("SELECT * FROM nodes")}
+        kids = {}
+        for r in c.execute("SELECT * FROM edges"):
+            if r["rel"] in TREE_REL:
+                kids.setdefault(r["dst"], []).append((r["src"], r["evidence"]))
+            elif r["rel"] == "tested_in_project":
+                kids.setdefault(r["src"], []).append((r["dst"], r["evidence"]))
+    out, seen = [], set()
+
+    def walk(n, d, ev=""):
+        if n in seen or n not in node or sum(map(len, out)) > max_chars:
+            return
+        seen.add(n)
+        x = node[n]
+        out.append("  " * d + f"- [{x['type']}] {x['label']}" + (f" — {x['notes'][:160]}" if x.get("notes") else "") + (f" ({ev[:90]})" if ev else ""))
+        if d < max_depth:
+            order = {"subfield": 0, "method": 1, "claim": 2, "paper": 3, "result": 4}
+            for k, e in sorted(kids.get(n, []), key=lambda z: (order.get(node.get(z[0], {}).get("type"), 5), z[0]))[:max_children]:
+                walk(k, d + 1, e)
+    walk(root, 0)
+    return "\n".join(out) or f"(empty tree under {root})"
+
+
+# ---- automatic placement in the knowledge tree (2026-12-18, user: "add it a tool classifier ... such that it can build these
+# method trees on its own"). Design from the literature (abstracts read; in the paper library):
+#  - LLM-guided aspect classification beats plain clustering or direct prompting for scientific-paper taxonomies
+#    (Context-Aware Hierarchical Taxonomy Generation, EMNLP 2025, 10.18653/v1/2025.emnlp-main.788);
+#  - tool-grounded LLM agents with structural validity checks, not free-form generation (arXiv 2611.13966).
+# So: retrieve the closest branches by text (each branch = its label, notes and its children's labels), let a small CPU
+# model choose one or propose a new subfield, then check the choice against the type order in code.
+import json as _json
+import math as _math
+import urllib.request as _url
+from collections import Counter as _Counter
+
+PLACER_MODEL = "qwen3:1.7b"   # CPU (num_gpu 0): the GPU stays with the worker and its jobs
+PARENT_TYPES = {"result": ("method",), "subfield": ("field", "subfield"), "field": ()}
+DEFAULT_PARENTS = ("field", "subfield")  # paper, method, claim, dataset, metric, concept
+
+
+def _toks(s):
+    return [w for w in re.findall(r"[a-z0-9]+", (s or "").lower()) if len(w) > 2]
+
+
+def _cands(nid, ntype):
+    allowed = PARENT_TYPES.get(ntype, DEFAULT_PARENTS)
+    with _con() as c:
+        nodes = {r["id"]: dict(r) for r in c.execute("SELECT * FROM nodes")}
+        kids = {}
+        for r in c.execute("SELECT src,dst,rel FROM edges"):
+            if r["rel"] in TREE_REL:
+                kids.setdefault(r["dst"], []).append(r["src"])
+    docs = {}
+    for i, n in nodes.items():
+        if n["type"] in allowed and i != nid:
+            docs[i] = " ".join([n["label"], n.get("notes") or ""] + [nodes[k]["label"] for k in kids.get(i, []) if k in nodes])
+    return nodes, docs
+
+
+def _rank(text, docs, k=6):
+    q = _Counter(_toks(text))
+    df = _Counter(w for d in docs.values() for w in set(_toks(d)))
+    N = len(docs) + 1
+    idf = {w: _math.log(N / (1 + f)) + 1 for w, f in df.items()}
+    def vec(c):
+        v = {w: (1 + _math.log(n)) * idf.get(w, _math.log(N) + 1) for w, n in c.items()}
+        s = _math.sqrt(sum(x * x for x in v.values())) or 1
+        return {w: x / s for w, x in v.items()}
+    qv = vec(q)
+    sc = {i: sum(qv.get(w, 0) * x for w, x in vec(_Counter(_toks(d))).items()) for i, d in docs.items()}
+    return sorted(sc.items(), key=lambda z: -z[1])[:k]
+
+
+def _ask(prompt):
+    body = {"model": PLACER_MODEL, "stream": False, "think": False, "format": "json", "messages": [{"role": "user", "content": prompt}],
+            "options": {"num_gpu": 0, "temperature": 0, "num_ctx": 4096, "num_predict": 200}}
+    r = _url.urlopen(_url.Request("http://127.0.0.1:11434/api/chat", _json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=180)
+    return _json.loads(_json.loads(r.read())["message"]["content"])
+
+
+def place(nid, use_llm=True):
+    """Attach node nid under the best parent: retrieval, then the small model's choice (or a new subfield), then a type check."""
+    with _con() as c:
+        n = c.execute("SELECT * FROM nodes WHERE id=?", (nid,)).fetchone()
+        if not n:
+            return {"error": f"no node {nid}"}
+        n = dict(n)
+        if c.execute("SELECT 1 FROM edges WHERE src=? AND rel IN ('belongs_to','subfield_of')", (nid,)).fetchone():
+            return {"placed": nid, "note": "already in the tree"}
+    if use_llm and n["type"] != "result":
+        try:
+            r = place_topdown(nid)
+            if r:
+                return r
+        except Exception:  # noqa: BLE001  (model unavailable: fall back to retrieval)
+            pass
+    nodes, docs = _cands(nid, n["type"])
+    if not docs:
+        return {"error": "no possible parent in the tree"}
+    top = _rank(n["label"] + " " + (n.get("notes") or ""), docs)
+    choice, how = top[0][0], f"retrieval {top[0][1]:.2f}"
+    if use_llm:
+        menu = "\n".join(f"{j + 1}. [{nodes[i]['type']}] {nodes[i]['label']}" for j, (i, _) in enumerate(top))
+        fields = [i for i, x in nodes.items() if x["type"] == "field"]
+        try:
+            a = _ask(f"""Place a new item in a research knowledge tree.
+ITEM [{n['type']}]: {n['label']}
+{(n.get('notes') or '')[:400]}
+
+CANDIDATE PARENTS (best text matches first):
+{menu}
+
+Answer JSON only: {{"choice": <number of the best parent>, "new_subfield": "<a short name, ONLY if none of the candidates fits and the item is not a result>", "why": "<few words>"}}""")
+            new = str(a.get("new_subfield") or "").strip()
+            if new and n["type"] != "result" and len(new) < 80:
+                anc = next((i for i, _ in top if nodes[i]["type"] in ("field", "subfield")), fields[0] if fields else None)
+                if anc:
+                    parent_field = anc if nodes[anc]["type"] == "field" else next(
+                        (e["dst"] for e in neighbors(anc, 1)["edges"] if e["src"] == anc and e["rel"] == "subfield_of"), anc)
+                    sid = add_node(new, "subfield", f"made by the placer for: {n['label'][:80]}", source="placer")
+                    add_edge(sid, parent_field, "subfield_of", "placer", "placer")
+                    choice, how = sid, f"new subfield under {nodes[parent_field]['label']} ({a.get('why', '')})"
+            else:
+                k = int(a.get("choice") or 1) - 1
+                if 0 <= k < len(top):
+                    choice, how = top[k][0], f"model's choice ({a.get('why', '')}); retrieval {top[k][1]:.2f}"
+        except Exception as e:  # noqa: BLE001  (Ollama down or bad JSON: keep the retrieval choice and say so)
+            how += f"; model unavailable ({type(e).__name__})"
+    ptype = (nodes.get(choice) or {}).get("type") or "subfield"
+    if ptype not in PARENT_TYPES.get(n["type"], DEFAULT_PARENTS):
+        return {"error": f"refused: a {n['type']} cannot go under a {ptype}"}
+    add_edge(nid, choice, "belongs_to", "placer: " + how[:120], "placer")
+    return {"placed": n["label"], "under": (nodes.get(choice) or {}).get("label", choice), "how": how}
+
+
+
+def _children(nodes, kids, i):
+    return [k for k in kids.get(i, []) if nodes.get(k, {}).get("type") in ("field", "subfield")]
+
+
+def place_topdown(nid):
+    """Top-down placement for papers, methods, claims, subfields: at each level the small model sees only the current
+    branch's subfields (with what each contains) and picks one, stops here, or opens a new subfield here."""
+    with _con() as c:
+        nodes = {r["id"]: dict(r) for r in c.execute("SELECT * FROM nodes")}
+        kids = {}
+        for r in c.execute("SELECT src,dst,rel FROM edges"):
+            if r["rel"] in TREE_REL:
+                kids.setdefault(r["dst"], []).append(r["src"])
+    n = nodes[nid]
+    item = f"[{n['type']}] {n['label']}\n{(n.get('notes') or '')[:400]}"
+    fields = [i for i, x in nodes.items() if x["type"] == "field" and i != nid]
+    cur, path = None, []
+    for depth in range(5):
+        opts = fields if cur is None else _children(nodes, kids, cur)
+        opts = [o for o in opts if o != nid]
+        if not opts:
+            break
+        desc = "\n".join(f"{j + 1}. {nodes[o]['label']}: contains " + (", ".join(nodes[k]["label"][:50] for k in kids.get(o, [])[:6]) or "(empty)")
+                         for j, o in enumerate(opts))
+        here = "" if cur is None else f'0 = stop here, under "{nodes[cur]["label"]}" (none of the options is more specific)\n'
+        a = _ask(f"""Classify a research item into a knowledge tree, one level at a time.
+ITEM {item}
+
+Which branch does it belong to? First name the item's main aspect (what problem it addresses), then choose.
+{here}{desc}
+
+Answer JSON only: {{"aspect": "<the item's main topic in a few words>", "choice": <number>, "new_subfield": "<a short name, ONLY if the item clearly does not fit any option{'' if cur is None else ' nor here'}>"}}""")
+        new = str(a.get("new_subfield") or "").strip()
+        try:
+            k = int(a.get("choice"))
+        except (TypeError, ValueError):
+            k = -1
+        if new and cur is not None and len(new) < 80 and not (1 <= k <= len(opts)):
+            sid = add_node(new, "subfield", f"made by the placer for: {n['label'][:80]}", source="placer")
+            add_edge(sid, cur, "subfield_of", "placer", "placer")
+            path.append(new + " (new)")
+            cur = sid
+            break
+        if 1 <= k <= len(opts):
+            cur = opts[k - 1]
+            path.append(nodes[cur]["label"])
+            continue
+        break
+    if cur is None:
+        return None
+    add_edge(nid, cur, "subfield_of" if n["type"] == "subfield" else "belongs_to", "placer: " + " > ".join(path)[:200], "placer")
+    return {"placed": n["label"], "under": " > ".join(path), "how": "top-down by the small model"}
