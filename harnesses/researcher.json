@@ -1,0 +1,24 @@
+{
+ "name": "researcher",
+ "description": "Your research workflow: pin down the question, read the library and recent work, check premises, answer with a table and sources, note what is unverified, and save findings to the knowledge graph.",
+ "level": "deep",
+ "phases": [
+  {
+   "name": "frame",
+   "prompt": "Question: {task}\\nRestate the question precisely, list what would count as an answer, and check its premises against the library (search_papers). Note any false or unsupported premise."
+  },
+  {
+   "name": "evidence",
+   "skill": "deep-research",
+   "prompt": "Question: {task}\\nFraming:\\n{frame}\\nGather evidence: search_papers with several wordings (more_queries), read_paper the best 4-8, then atlas_search once for recent work. Record each finding with its paper id."
+  },
+  {
+   "name": "answer",
+   "prompt": "Question: {task}\\nEvidence:\\n{evidence}\\nAnswer in plain language: the answer first, then a table (claim | evidence | paper id | strength), what is disputed, what is unknown, and [UNVERIFIED] items. Compare against the strongest baseline the sources give."
+  },
+  {
+   "name": "graph",
+   "prompt": "From this answer, add the well-supported facts to the knowledge graph with kg_add (papers, methods, datasets, findings as nodes; relations with the paper id as evidence). Then summarise what you added.\\n{answer}"
+  }
+ ]
+}

@@ -1,0 +1,10 @@
+{
+ "name": "improve-app",
+ "description": "Change this app itself (Local Research Bridge): read its code, plan, edit with your approval, check it compiles, commit to its local git history, restart. Needs 'code' on.",
+ "level": "deep",
+ "phases": [
+  {"name": "understand", "prompt": "Change wanted in this app: {task}\nThe app's own code is in its app folder (app.py server, index.html page, skills/, harnesses/, kg.py, tasks.py, browser.py, memory.py, rag.py). Use list_dir and read_file to find where the change goes. Describe the current code there. Do not edit yet."},
+  {"name": "implement", "prompt": "Change: {task}\nWhat you found:\n{understand}\nMake the change with edit_file (small unique snippets). Then run_command in the app folder: '.venv\\Scripts\\python.exe -m py_compile app.py' (and any other .py you edited). If it fails, fix it. When it compiles, run_command: git add -A; git commit -m \"self-edit: <short description>\". Report what changed."},
+  {"name": "restart", "prompt": "If the edit compiled and was committed, call restart_app and say that the page must be reloaded. If anything failed, do not restart; explain and suggest 'git checkout -- .' to undo.\n{implement}"}
+ ]
+}

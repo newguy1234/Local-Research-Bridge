@@ -1,0 +1,1293 @@
+"""Goal runs: give the agents one goal. They work in rounds, for as long as it takes (no time limit unless you set one),
+until every check of the goal passes when the APP runs it, or you stop them. The agents cannot end the run, change
+the goal, change its checks, or touch the files the checks depend on. Only you can, from the app.
+
+Round 0 (planning): the planner looks at the project and proposes CHECKS (each a command the app will run itself, and
+what its output must show), files to PROTECT (evaluation code, test/dev data, scorers), and a plan. The critic argues
+with the checks. Then the run WAITS FOR YOUR APPROVAL; you can edit the checks first. After that they are locked.
+
+Each round after that:
+  1. WORKER: an agent chat (library, project files, code tools) does the next step and must run what it writes.
+     Long or GPU-heavy jobs go to start_job; wait_job ends the round.
+  2. The APP runs every open check's command itself, in a fresh process (printing "passed" in the worker's session
+     counts for nothing), and checks the protected files: a changed one is restored and the round does not count.
+  3. CRITIC: a second agent reads the worker's report, its tool outputs, its code changes (scanned for hardcoded
+     results, swallowed errors, skipped tests, test data in training) and the app's check outputs. It argues back:
+     which checks pass (quoting the check output: the quote must really be in it, and a non-zero exit code never
+     passes), what is unsupported or looks like gaming, what to do next.
+  4. Everything is saved in data/goals/<id>/ (journal.md is the readable log); a run resumes after restarts.
+When all checks pass, the app re-runs all of them; only then is the goal won.
+No progress for 3 rounds: another model takes over as worker; 6: the plan is redone (never the goal); and so on.
+While a job runs, the big model is unloaded (the GPU is the job's) and a small model on the CPU watches the job's log.
+"""
+import ctypes
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import guard
+import workbench
+
+HERE = Path(__file__).resolve().parent
+GOALS = HERE / "data" / "goals"
+LIVE = {}  # goal id -> events of the running round (for the app's view)
+CTRL = {}  # goal id -> "stop" | "pause"
+LAST = {}  # goal id -> text of goal.json as the app last wrote it (anything else is tampering)
+PHASE = {}  # goal id -> the node of the workflow graph it is in now
+_lock = threading.RLock()
+ACTIVE_STATES = ("planning", "running", "waiting_job")
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class Halt(BaseException):
+    """Ends the current round from inside a chat (stop, pause, wait for a job). BaseException, so that tool error
+    handling (Exception) inside the chat cannot swallow it."""
+    def __init__(self, why):
+        super().__init__(why)
+        self.why = why
+
+
+# ------------------------------------------------------------------ storage (tamper-checked)
+def gdir(gid):
+    return GOALS / gid
+
+
+def journal(gid, text):
+    with open(gdir(gid) / "journal.md", "a", encoding="utf-8") as f:
+        f.write(text.rstrip() + "\n\n")
+
+
+def load(gid):
+    p = gdir(gid) / "goal.json"
+    text = p.read_text(encoding="utf-8")
+    if gid in LAST and text != LAST[gid]:  # changed by something other than the app: put the app's version back
+        p.write_text(LAST[gid], encoding="utf-8")
+        journal(gid, "- **goal.json was changed outside the app; the app's version was restored.**")
+        text = LAST[gid]
+    return json.loads(text)
+
+
+def save(g):
+    d = gdir(g["id"])
+    d.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(g, indent=1, ensure_ascii=False)
+    tmp = d / "goal.json.tmp"
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, d / "goal.json")
+    LAST[g["id"]] = text
+
+
+def listing():
+    out = []
+    for p in sorted(GOALS.glob("*/goal.json"), reverse=True):
+        try:
+            g = load(p.parent.name)
+        except (OSError, ValueError):
+            continue
+        out.append({k: g.get(k) for k in ("id", "goal", "status", "round", "project", "model", "critic_model", "deadline", "created", "why", "last_turn")}
+                   | {"met": sum(c["status"] == "met" for c in g.get("checks", [])), "checks": len(g.get("checks", []))})
+    return out
+
+
+SPEED = GOALS / "cpu_speed.json"  # measured CPU speed of small models (the overseer runs on the CPU)
+CPU_PREFER = ("qwen3:1.7b", "qwen3:0.6b", "gemma3:1b", "llama3.2:1b", "granite3.1-moe:1b", "qwen3:4b")
+
+
+def cpu_speeds():
+    try:
+        return json.loads(SPEED.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def measure_cpu(app, model):
+    """Time one overseer-sized request on the CPU (num_gpu 0). Saved so it is measured once per model."""
+    log = ("step 120/400 loss 0.6931 lr 5e-05\n" * 30)
+    t = time.time()
+    r = json.loads(urllib.request.urlopen(urllib.request.Request(app.OLLAMA + "/api/chat", json.dumps({
+        "model": model, "stream": False, "format": "json", "keep_alive": "10m", "think": False,
+        "messages": [{"role": "user", "content": "Job log end:\n" + log + '\nReturn JSON {"status": "healthy" or "problem", "note": "what the log shows"}'}],
+        "options": {"num_gpu": 0, "num_ctx": 4096, "num_predict": 60, "temperature": 0}}).encode(), {"Content-Type": "application/json"}), timeout=900).read())
+    d = {"write_tok_s": round(r.get("eval_count", 0) / max(1e-9, r.get("eval_duration", 1) / 1e9), 1),
+         "read_tok_s": round(r.get("prompt_eval_count", 0) / max(1e-9, r.get("prompt_eval_duration", 1) / 1e9), 1),
+         "seconds": round(time.time() - t, 1), "json_ok": _json_from(r["message"]["content"]) is not None,
+         "measured": datetime.now().isoformat(timespec="seconds")}
+    sp = cpu_speeds()
+    sp[model] = d
+    GOALS.mkdir(parents=True, exist_ok=True)
+    SPEED.write_text(json.dumps(sp, indent=1), encoding="utf-8")
+    return d
+
+
+def overseer_choices(app):
+    """Small installed models (<= 6 GB) with their measured CPU speed; '' = rules only (no model)."""
+    try:
+        ms = [(m["name"], m["size"]) for m in app.get("/api/tags")["models"] if m["size"] <= 6 * 2**30]
+    except Exception:
+        ms = []
+    sp = cpu_speeds()
+    return [{"model": "", "label": "rules only (no model)"}] + [
+        {"model": n, "gb": round(sz / 2**30, 1), "cpu": sp.get(n), "label": n + (f" · {sp[n]['write_tok_s']} tok/s on CPU" if n in sp else "")}
+        for n, sz in sorted(ms, key=lambda x: x[1])]
+
+
+def default_overseer(app):
+    """The fastest small model measured on the CPU (>= 8 tok/s and valid JSON); else a preferred small one if installed;
+    else none (rules only)."""
+    sp = cpu_speeds()
+    try:
+        have = {m["name"] for m in app.get("/api/tags")["models"]}
+    except Exception:
+        have = set()
+    good = sorted((v["write_tok_s"], n) for n, v in sp.items() if n in have and v.get("json_ok") and v.get("write_tok_s", 0) >= 8)
+    if good:
+        return good[-1][1]
+    return next((m for m in CPU_PREFER if m in have and m not in sp), "")
+
+
+def set_overseer(gid, model):
+    with _lock:
+        g = load(gid)
+        g["overseer_model"] = model
+        save(g)
+    journal(gid, f"- **you set the job overseer to** {model or 'rules only'}")
+    return g["status"]
+
+
+def gpu_total_mb():
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"], capture_output=True, text=True,
+                             timeout=10, creationflags=CREATE_NO_WINDOW).stdout
+        return max(int(x) for x in out.split())
+    except Exception:
+        return 0
+
+
+def gpu_ready(app, model):
+    """Is it OK to wake the worker model on the GPU? (True when it fits next to whatever else uses the GPU, or when it
+    could never fit the GPU anyway, so waiting would not help.)"""
+    try:
+        need = app.need_mb(model, 16384)
+        total = gpu_total_mb()
+        return need > total * 0.97 or need <= app.gpu_room(model) + 1024  # up to 1 GB short: Ollama keeps a few layers on the CPU
+    except Exception:
+        return True
+
+
+def create(goal, project, model, critic_model="", overseer_model="auto", hours=0, round_minutes=20, app=None):
+    if not guard.project_folder(project):
+        raise ValueError("choose a project: the agents may write only inside its folder")
+    if not goal.strip():
+        raise ValueError("write the goal first")
+    gid = datetime.now().strftime("%Y%m%d-%H%M%S")
+    hours = float(hours or 0)
+    g = {"id": gid, "goal": goal.strip(), "project": project, "model": model, "critic_model": critic_model or model,
+         "overseer_model": overseer_model if overseer_model is not None and overseer_model != "auto" else (default_overseer(app) if app else ""), "hours": hours,
+         "round_minutes": int(round_minutes), "created": datetime.now().isoformat(timespec="seconds"),
+         "deadline": (datetime.now() + timedelta(hours=hours)).isoformat(timespec="seconds") if hours > 0 else None,
+         "status": "queued", "round": 0, "checks": [], "protect": [], "protected": {}, "plan": [], "next": "",
+         "objections": [], "notes": [], "inbox": [], "jobs": {}, "waiting": None, "no_progress": 0,
+         "tried_models": [model], "why": "", "replan_note": ""}
+    save(g)
+    journal(gid, f"# Goal {gid}\n\n{g['goal']}\n\nProject: {project} · worker: {model} · critic: {g['critic_model']} · "
+                 f"job overseer: {g['overseer_model'] or 'rules only'} (CPU) · time: " + (f"{hours:g} h" if hours > 0 else "until it wins"))
+    return g
+
+
+# ------------------------------------------------------------------ protected files (evaluation code, test data)
+def _sha(p):
+    try:
+        return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _resolve(g, rel):
+    root = Path(guard.project_folder(g["project"]))
+    p = (root / rel).resolve()
+    return p if root.resolve() in p.parents or p == root.resolve() else None
+
+
+def lock_files(g):
+    """Snapshot every protected file that exists now; ones that appear later are locked when first seen."""
+    snap = gdir(g["id"]) / "protected"
+    for rel in g["protect"]:
+        p = _resolve(g, rel)
+        if not p:
+            continue
+        files = [p] if p.is_file() else ([f for f in p.rglob("*") if f.is_file()][:2000] if p.is_dir() else [])
+        for f in files:
+            key = str(f.relative_to(Path(guard.project_folder(g["project"])).resolve()))
+            if key in g["protected"]:
+                continue
+            dst = snap / key
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if f.stat().st_size <= 500 * 2**20:
+                shutil.copy2(f, dst)
+                g["protected"][key] = _sha(f)
+
+
+def is_protected(gid, path):
+    try:
+        g = load(gid)
+    except (OSError, ValueError):
+        return False
+    root = Path(guard.project_folder(g["project"]) or "").resolve()
+    p = Path(path).resolve()
+    for rel in g.get("protect", []):
+        q = (root / rel).resolve()
+        if p == q or q in p.parents:
+            return True
+    return False
+
+
+def check_files(g):
+    """Protected files changed or deleted since locked: restore them. New ones that now exist: lock them.
+    Returns (restored, newly_locked)."""
+    root = Path(guard.project_folder(g["project"])).resolve()
+    snap = gdir(g["id"]) / "protected"
+    restored = []
+    for key, sha in g["protected"].items():
+        f = root / key
+        if _sha(f) != sha and (snap / key).exists():
+            f.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(snap / key, f)
+            restored.append(key)
+    before = set(g["protected"])
+    lock_files(g)
+    return restored, sorted(set(g["protected"]) - before)
+
+
+# ------------------------------------------------------------------ background jobs
+def _alive(pid):
+    """Is the process still running? (OpenProcess + GetExitCodeProcess; never signals it)"""
+    k = ctypes.windll.kernel32
+    h = k.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    code = ctypes.c_ulong()
+    ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+    k.CloseHandle(h)
+    return bool(ok) and code.value == 259  # STILL_ACTIVE
+
+
+def _tail(path, n=3000):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - n * 3))
+            return f.read().decode("utf-8", "replace")[-n:]
+    except OSError:
+        return ""
+
+
+def job_state(g, jid):
+    j = dict(g["jobs"].get(jid) or {})
+    if not j:
+        return None
+    tail = _tail(j["log"])
+    m = re.search(r"\[job finished, exit code (-?\d*)\]", tail)
+    if m:
+        j.update(status="finished", exit=m.group(1) or "?")
+    elif not _alive(j["pid"]):
+        j.update(status="finished", exit=j.get("exit") or "unknown (no exit line)")
+    return j, tail
+
+
+TOOLS = [
+    {"type": "function", "function": {"name": "start_job", "description": "Start a long or GPU-heavy command (training, a big evaluation, a download) in the background, in the project folder; output goes to a log. Use it for anything over ~5 minutes or that needs the GPU (your own model fills the GPU), then call wait_job.",
+     "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "PowerShell command, e.g. python train.py --epochs 1"}, "name": {"type": "string", "description": "short name, letters/digits"}}, "required": ["command"]}}},
+    {"type": "function", "function": {"name": "job_status", "description": "Is a background job still running? Its state, exit code if finished, and the end of its log.",
+     "parameters": {"type": "object", "properties": {"job": {"type": "string"}}, "required": ["job"]}}},
+    {"type": "function", "function": {"name": "wait_job", "description": "End this round and wait until the job finishes or max_minutes pass. Your model is unloaded so the job has the GPU; a small model watches the log. The next round gets the log.",
+     "parameters": {"type": "object", "properties": {"job": {"type": "string"}, "max_minutes": {"type": "integer"}}, "required": ["job"]}}},
+    {"type": "function", "function": {"name": "delete_file", "description": "Delete a file or folder inside the project. It is moved to this goal's trash (the user can restore it), never erased. Protected files cannot be deleted.",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "project-relative path"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "stop_job", "description": "Stop one of this goal's background jobs.",
+     "parameters": {"type": "object", "properties": {"job": {"type": "string"}}, "required": ["job"]}}},
+]
+TOOL_NAMES = {t["function"]["name"] for t in TOOLS}
+
+
+def run_tool(name, a, opts, needs_ok=None):
+    gid = opts.get("_goal")
+    if not gid:
+        return "Job tools work only inside a goal run."
+    with _lock:
+        g = load(gid)
+    if name == "delete_file":
+        root = Path(guard.project_folder(g["project"])).resolve()
+        p = (root / a["path"]).resolve()
+        if p == root or root not in p.parents:
+            return "Refused: only files inside the project can be deleted."
+        if not p.exists():
+            return f"Not found: {a['path']}"
+        if is_protected(gid, p) or any(x in p.parts for x in (".git",)):
+            return "Refused: that file is protected (locked by the user) or part of git."
+        dest = gdir(gid) / "trash" / datetime.now().strftime("%H%M%S") / p.relative_to(root)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(p), str(dest))
+        journal(gid, f"- **deleted** `{p.relative_to(root)}` (in the goal's trash: {dest})")
+        return f"Moved {p.relative_to(root)} to the goal's trash ({dest}); the user can restore it."
+    if name == "start_job":
+        cmd = a["command"]
+        ok, why = guard.command_ok(cmd)
+        if not ok:
+            return "Refused: " + why
+        if needs_ok and needs_ok(dict(opts, approval="auto"), "command", cmd):
+            return "Refused: the command deletes, pushes, resets or forces, or names a path outside the project; goal runs never do that."
+        jid = re.sub(r"\W+", "", a.get("name") or "")[:24] or f"job{len(g['jobs']) + 1}"
+        if jid in g["jobs"]:
+            jid += str(len(g["jobs"]) + 1)
+        jd = gdir(gid) / "jobs"
+        jd.mkdir(exist_ok=True)
+        ps1, log = jd / f"{jid}.ps1", jd / f"{jid}.log"
+        ps1.write_text(f"$ErrorActionPreference = 'Continue'\n{cmd}\n\"[job finished, exit code $LASTEXITCODE]\"\n", encoding="utf-8-sig")
+        p = subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)], cwd=guard.project_folder(g["project"]),
+                             env=workbench.env_vars(workbench.env_for(f"goal-{gid}", guard.project_folder(g["project"]))),
+                             stdout=open(log, "wb"), stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW)
+        with _lock:
+            g = load(gid)
+            g["jobs"][jid] = {"command": cmd, "pid": p.pid, "log": str(log), "started": datetime.now().isoformat(timespec="seconds"), "status": "running"}
+            save(g)
+        journal(gid, f"- job **{jid}** started: `{cmd}` (pid {p.pid})")
+        return f"Job {jid} started (pid {p.pid}); log: {log}. Call wait_job to pause until it ends, or job_status to peek."
+    jid = a.get("job", "")
+    st = job_state(g, jid)
+    if not st:
+        return f"No job {jid}. Jobs: {', '.join(g['jobs']) or 'none'}"
+    j, tail = st
+    if name == "job_status":
+        return f"{jid}: {j['status']}" + (f", exit code {j.get('exit')}" if j["status"] == "finished" else "") + f"\nlog end:\n{tail}"
+    if name == "stop_job":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(j["pid"])], capture_output=True, creationflags=CREATE_NO_WINDOW)
+        return f"{jid} stopped."
+    if name == "wait_job":
+        if j["status"] == "finished":
+            return f"{jid} already finished (exit code {j.get('exit')}).\nlog end:\n{tail}"
+        with _lock:
+            g = load(gid)
+            g["waiting"] = {"job": jid, "until": (datetime.now() + timedelta(minutes=int(a.get("max_minutes") or 240))).isoformat(timespec="seconds")}
+            save(g)
+        raise Halt("wait_job")
+    return "unknown job tool"
+
+
+# ------------------------------------------------------------------ helpers
+def _norm(s):
+    return re.sub(r"\s+", " ", str(s or "")).strip().lower()
+
+
+def _json_from(text):
+    """The JSON object in a reply (models sometimes add prose or ```json fences)."""
+    text = text or ""
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    a, b = text.find("{"), text.rfind("}")
+    if a != -1 and b > a:
+        try:
+            return json.loads(text[a:b + 1])
+        except ValueError:
+            return None
+    return None
+
+
+SCAM = [  # patterns in ADDED code lines that often mean a result is faked rather than earned
+    (r"(?i)\b(acc|accuracy|f1|score|auc|precision|recall|bleu|rouge|j)\w*['\"]?\s*[:=]\s*0?\.\d{2,}", "a metric set to a literal number"),
+    (r"(?i)print\(.*\b(pass(ed)?|success|accuracy|score)\b.*\d", "printing a success word or a score with a fixed number"),
+    (r"(?i)except(\s+\w+)?(\s+as\s+\w+)?\s*:\s*(pass|continue)\b", "an error caught and ignored"),
+    (r"(?i)@pytest\.mark\.skip|unittest\.skip|assert\s+true\b|pytest\.skip\(", "a skipped or always-true test"),
+    (r"(?i)(test|dev|valid)\w*\.(csv|jsonl?|parquet|tsv)", "a test/dev/validation data file named in code (fine if it is only PREDICTED on after training; leakage if it is used to train, tune or choose)"),
+    (r"(?i)(random_state|seed)\s*=\s*\d+", "a seed set or changed"),
+]
+
+
+def scam_scan(diffs):
+    found = []
+    for d in diffs:
+        for line in d.splitlines():
+            if line.startswith("+") and not line.startswith("+++"):
+                for pat, what in SCAM:
+                    if re.search(pat, line):
+                        found.append(f"{what}: {line[1:].strip()[:160]}")
+    return found[:20]
+
+
+def keep_awake(on):
+    """While a goal runs, Windows may not sleep (the run stops if the PC sleeps)."""
+    try:
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | (0x00000001 if on else 0))
+    except Exception:
+        pass
+
+
+class Runner:
+    """Runs one goal at a time (one GPU) and resumes active goals after a restart."""
+
+    def __init__(self, app):
+        self.app = app
+        self.current = None
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    # -------- JSON replies outside chat(), at the loaded context (no reload); cpu=True keeps the GPU free
+    def ask_json(self, model, prompt, max_tokens=1500, cpu=False):
+        a = self.app
+        if cpu:
+            ctx = 4096
+        else:
+            loaded = [m for m in a.get("/api/ps")["models"] if m["name"] == model]
+            ctx = loaded[0].get("context_length") if loaded else min(32768, a.max_fit_ctx(model))
+            if not loaded:
+                a.unload_all()
+        req = {"model": model, "messages": [{"role": "user", "content": prompt}], "stream": False, "format": "json",
+               "keep_alive": os.environ.get("BRIDGE_KEEP_ALIVE", "30m"), "think": False,
+               "options": {"num_ctx": ctx, "num_predict": max_tokens, "temperature": 0.2, **({"num_gpu": 0} if cpu else {})}}
+        if model in getattr(a, "NO_THINK", set()):
+            req.pop("think")
+        for _ in range(2):
+            try:
+                r = json.loads(urllib.request.urlopen(urllib.request.Request(a.OLLAMA + "/api/chat", json.dumps(req).encode(),
+                                                                             {"Content-Type": "application/json"}), timeout=1800).read())
+                return _json_from(r["message"]["content"]) or {}
+            except urllib.error.HTTPError as e:
+                if "think" in e.read().decode("utf-8", "replace").lower() and "think" in req:
+                    req.pop("think")
+                    continue
+                raise
+        return {}
+
+    # -------- one agent chat (planner / worker) with the goal's tools
+    def agent(self, g, prompt, max_minutes, max_steps, ev_log, model=None, cmd_cap_s=900):
+        gid = g["id"]
+        LIVE[gid] = []
+
+        def emit(ev):
+            if CTRL.get(gid) in ("stop", "pause"):
+                raise Halt(CTRL[gid])
+            if ev.get("type") in ("token", "thinking"):
+                if LIVE[gid] and LIVE[gid][-1]["type"] == ev["type"]:
+                    LIVE[gid][-1]["text"] += ev["text"]
+                else:
+                    LIVE[gid].append(dict(ev))
+            elif ev.get("type") not in ("done", "stats", "reset_answer"):
+                LIVE[gid].append(dict(ev))
+            if ev.get("type") in ("tool_call", "tool_result", "info", "error"):
+                ev_log.append(ev)
+            del LIVE[gid][:-300]
+        opts = {"code": True, "tools": True, "approval": "auto", "unattended": True, "project": g["project"], "level": "standard",
+                "think": False, "max_minutes": max_minutes, "max_steps": max_steps, "switch_after_min": max(5, max_minutes / 2),
+                "_goal": gid, "preload": True, "cmd_cap_s": cmd_cap_s}  # a blocking command may not eat the round: long runs go to start_job
+        try:
+            out = self.app.chat({"model": model or g["model"], "chat_id": f"goal-{gid}", "messages": [{"role": "user", "content": prompt}], "options": opts}, emit)
+        finally:  # nothing the round started in its terminal or Python session outlives it (long runs belong in start_job)
+            for kind in ("terminal", "python"):
+                workbench.restart(f"goal-{gid}", kind)
+        return out or "".join(e["text"] for e in LIVE.get(gid, []) if e["type"] == "token")
+
+    # -------- the loop
+    def loop(self):
+        while True:
+            try:
+                self.tick()
+            except Exception as e:
+                print("goal runner:", type(e).__name__, e, flush=True)
+            time.sleep(5)
+
+    def tick(self):
+        if self.current:
+            return
+        goals = [x for x in listing() if x["status"] in ACTIVE_STATES + ("queued",)]
+        # several goals share the one GPU in turns: whichever had its last round longest ago goes next
+        goals.sort(key=lambda x: (x.get("last_turn") or "", x["id"]))
+        if goals:
+            self.current = goals[0]["id"]
+            keep_awake(True)
+            try:
+                self.run(goals[0]["id"])
+            finally:
+                self.current = None
+                keep_awake(False)
+
+    def run(self, gid):
+        CTRL.pop(gid, None)
+        env = load(gid).get("env")
+        if env and Path(env, "Scripts", "python.exe").exists():
+            workbench.ENV_OF[f"goal-{gid}"] = env  # the Python environment you chose for this goal
+        while True:
+            with _lock:
+                g = load(gid)
+            if g["status"] not in ACTIVE_STATES + ("queued",):
+                return
+            if g.get("deadline") and datetime.now() >= datetime.fromisoformat(g["deadline"]):
+                return self.finish(g, "out_of_time", "the time limit you set is used up")
+            while getattr(self.app, "ACTIVE", {}).get("n"):  # you are chatting: wait between rounds rather than compete for the GPU
+                LIVE[gid] = [{"type": "info", "text": "paused between rounds while you use the chat…"}]
+                if CTRL.get(gid) in ("stop", "pause"):
+                    break
+                time.sleep(10)
+            t_gpu = time.time()
+            while not g.get("waiting") and not gpu_ready(self.app, g["model"]) and CTRL.get(gid) not in ("stop", "pause"):
+                # another program (a training run, say) holds the GPU: the big model stays asleep until there is room
+                if time.time() - t_gpu < 15:
+                    journal(gid, f"- the GPU is busy with another program; {g['model']} waits until it has room")
+                LIVE[gid] = [{"type": "info", "text": f"waiting for the GPU: another program uses it; {g['model']} wakes when it fits "
+                                                      f"({int(self.app.gpu_room(g['model']))} MB free of {int(self.app.need_mb(g['model'], 16384))} MB needed)"}]
+                time.sleep(60)
+            try:
+                if CTRL.get(gid) in ("stop", "pause"):
+                    raise Halt(CTRL[gid])
+                if not g["checks"]:
+                    self.plan(g)
+                elif g.get("waiting"):
+                    self.wait(g)
+                else:
+                    self.round(g)
+                with _lock:
+                    g = load(gid)
+                    g["errors"] = 0
+                    g["last_turn"] = datetime.now().isoformat(timespec="seconds")
+                    save(g)
+                if sum(x["status"] in ACTIVE_STATES + ("queued",) for x in listing()) > 1:
+                    with _lock:  # another goal is waiting: take turns, round by round (this one waits in the queue)
+                        g = load(gid)
+                        if g["status"] in ("running", "planning"):
+                            g["status"] = "queued"
+                            save(g)
+                    return
+            except Halt as h:
+                if h.why in ("stop", "pause"):
+                    with _lock:
+                        g = load(gid)
+                        g["status"] = "stopped" if h.why == "stop" else "paused"
+                        save(g)
+                    journal(gid, f"**{g['status']} by you** in round {g['round']}.")
+                    CTRL.pop(gid, None)
+                    self.app.unload_all()
+                    return
+            except Exception as e:
+                with _lock:
+                    g = load(gid)
+                    g["errors"] = g.get("errors", 0) + 1
+                    save(g)
+                journal(gid, f"- round {g['round']} error: {type(e).__name__}: {str(e)[:300]}")
+                time.sleep(min(600, 30 * g["errors"]))  # keep trying; back off when errors repeat
+
+    def finish(self, g, status, why):
+        with _lock:
+            g = load(g["id"])
+            g.update(status=status, why=why, finished=datetime.now().isoformat(timespec="seconds"))
+            save(g)
+        journal(g["id"], f"## Finished: {status}\n\n{why}. Checks passing: {sum(c['status'] == 'met' for c in g['checks'])} of {len(g['checks'])}.\n\n"
+                + "\n".join(f"- [{'x' if c['status'] == 'met' else ' '}] {c['id']} {c['text']}" + (f" (evidence: `{c['evidence'][:200]}`)" if c.get("evidence") else "") for c in g["checks"]))
+        self.app.unload_all()
+
+    # -------- round 0: checks, protected files and plan; argued over once; then your approval
+    def plan(self, g, comment=""):
+        gid = g["id"]
+        comment = comment or g.get("replan_note", "")
+        PHASE[gid] = "plan"
+        with _lock:
+            g = load(gid)
+            g["status"] = "planning"
+            save(g)
+        folder = guard.project_folder(g["project"])
+        ev = []
+        tree = project_tree(folder)
+        report = self.agent(g, f"""You are planning a long autonomous project. GOAL (fixed; you may not change it):
+{g['goal']}
+
+The project folder is {folder} (relative paths are inside it). What is in it now (the app listed it for you):
+{tree}
+
+Work in this order, and spend at most 3 steps on papers: (1) read the files the goal names (read_file with
+outline=true first for big ones), (2) run the existing evaluation scripts once in the terminal to see today's numbers,
+(3) only then, if needed, the paper library. Do not build the solution: only write the check scripts under checks/.
+{('The user commented on the last proposal: ' + comment) if comment else ''}
+Then propose:
+1. CHECKS: 2 to 6 checks that together prove the goal is reached. For each: a command the app will run itself in the
+   project folder, in WINDOWS POWERSHELL (no grep, wc, head, &&: use python or Select-String), with the project's Python
+   on PATH, and what its output must show to pass (a number, a threshold, exit code 0). A check needing more than one
+   Python statement goes in a small script under checks/ (e.g. checks/check_mean.py, written by you now, read-only
+   afterwards) and the command runs it: python checks/check_mean.py. A check must not be passable by printing text: it must run the real evaluation on the
+   real data. No check may rest on opinion or on papers that were not read.
+2. PROTECT: project-relative paths (no wildcards) that must not change during the run: evaluation/scoring code,
+   test/dev/validation data and labels, the checks/ folder. NEVER the files the worker has to create or edit.
+3. PLAN: ordered steps, smallest useful step first.
+Never train anything while planning (commands are cut off after 3 minutes).""", max_minutes=25, max_steps=35, ev_log=ev, cmd_cap_s=180)
+        draft = self.ask_json(g["model"], f"""Turn this planning note into JSON:
+{{"checks": [{{"text": "what it proves", "verify": "PowerShell command the app runs in the project folder", "pass_if": "what the output must show"}}],
+ "protect": ["project-relative path", ...], "plan": ["step", ...]}}
+
+GOAL: {g['goal']}
+
+PLANNING NOTE:
+{report[-7000:]}""")
+        checks = [c for c in (draft.get("checks") or []) if isinstance(c, dict) and c.get("text") and c.get("verify")][:6]
+        crit = self.ask_json(g["critic_model"], f"""You are the critic. Argue with these checks for the goal below.
+Each check's "verify" must be a real command that runs the real evaluation on the real data (not one that a script could
+pass by printing text), with a specific "pass_if" (a number or threshold, exit code 0). Together they must mean the goal
+is reached, not just that files exist. Test/dev data and evaluation code must be in "protect". Rewrite weak checks,
+add missing ones. 2 to 6 checks.
+Return JSON: {{"objections": ["..."], "checks": [{{"text": "...", "verify": "...", "pass_if": "..."}}], "protect": ["..."]}}
+
+GOAL: {g['goal']}
+
+PROPOSED: {json.dumps({'checks': checks, 'protect': draft.get('protect') or []}, indent=1, ensure_ascii=False)}""")
+        final = [c for c in (crit.get("checks") or []) if isinstance(c, dict) and c.get("text") and c.get("verify")][:6] or checks
+        if not final:
+            raise RuntimeError("the planner produced no checks")
+        protect = sorted({str(p).strip().lstrip("./\\") for p in (crit.get("protect") or []) + (draft.get("protect") or [])
+                          if str(p).strip() and not re.search(r"[*?]", str(p)) and str(p).strip().lower() not in _norm(g["goal"])
+                          and Path(str(p)).name.lower() not in _norm(g["goal"]).split()})[:40]
+        final = self.dry_run(g, final)
+        with _lock:
+            g = load(gid)
+            g["proposal"] = {"checks": [{"text": c["text"], "verify": c["verify"], "pass_if": c.get("pass_if", "exit code 0"), "dry_run": c.get("dry_run", "")} for c in final],
+                             "protect": protect, "plan": [str(p) for p in (draft.get("plan") or [])][:12],
+                             "objections": [str(o) for o in crit.get("objections") or []]}
+            g["status"] = "awaiting_approval"
+            save(g)
+        journal(gid, "## Proposal (waiting for your approval)\n\nCritic's objections to the first draft:\n" + "\n".join(f"- {o}" for o in g["proposal"]["objections"] or ["(none)"])
+                + "\n\nChecks:\n" + "\n".join(f"- {c['text']}\n  - app runs: `{c['verify']}`\n  - passes if: {c['pass_if']}" for c in g["proposal"]["checks"])
+                + "\n\nProtected: " + (", ".join(protect) or "(none)") + "\n\nPlan:\n" + "\n".join(f"{i + 1}. {p}" for i, p in enumerate(g["proposal"]["plan"])))
+
+    def dry_run(self, g, checks):
+        """Run each proposed check once now. A command that cannot even run (bash in PowerShell, a Python syntax error)
+        is sent back to be rewritten once; the outputs are shown to you at approval."""
+        folder = guard.project_folder(g["project"])
+        env = workbench.env_vars(workbench.env_for(f"goal-{g['id']}", folder))
+        broken = []
+        for c in checks:
+            c["pass_if"] = str(c.get("pass_if", "exit code 0"))
+            try:
+                r = subprocess.run(["powershell", "-NoProfile", "-Command", c["verify"]], cwd=folder, capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=300, env=env, creationflags=CREATE_NO_WINDOW)
+                c["dry_run"] = f"exit {r.returncode}: " + (r.stdout + r.stderr)[-600:]
+            except subprocess.TimeoutExpired:
+                c["dry_run"] = "timed out after 5 min"
+            if re.search(r"(?i)is not recognized as|SyntaxError|ParserError|unexpected token|Missing expression", c["dry_run"]) \
+                    or re.search(r"(^|\|)\s*(grep|wc|head|tail|awk|sed)\b|&&", c["verify"]):
+                broken.append(c)
+        if broken:
+            fix = self.ask_json(g["critic_model"], f"""These check commands cannot run: they are run by Windows PowerShell in the project folder
+(Python on PATH). Rewrite each so it runs: no bash tools (grep, wc, head, &&); one-line python -c only for single
+expressions, otherwise a script under checks/ (say its content in "script"). Keep what each check proves.
+{json.dumps([{k: c[k] for k in ('text', 'verify', 'pass_if', 'dry_run')} for c in broken], ensure_ascii=False, indent=1)}
+Return JSON: {{"checks": [{{"text": "...", "verify": "...", "pass_if": "...", "script_path": "checks/...py or empty", "script": "file content or empty"}}]}}""")
+            for old, new in zip(broken, fix.get("checks") or []):
+                if not isinstance(new, dict) or not new.get("verify"):
+                    continue
+                sp = str(new.get("script_path") or "")
+                if sp.startswith("checks/") and new.get("script") and sp.endswith(".py"):
+                    dst = Path(folder) / sp
+                    dst.parent.mkdir(exist_ok=True)
+                    dst.write_text(new["script"], encoding="utf-8")
+                old.update(text=new.get("text") or old["text"], verify=new["verify"], pass_if=str(new.get("pass_if") or old["pass_if"]))
+                try:
+                    r = subprocess.run(["powershell", "-NoProfile", "-Command", old["verify"]], cwd=folder, capture_output=True, text=True, encoding="utf-8",
+                                       errors="replace", timeout=300, env=env, creationflags=CREATE_NO_WINDOW)
+                    old["dry_run"] = "(rewritten) exit " + str(r.returncode) + ": " + (r.stdout + r.stderr)[-600:]
+                except subprocess.TimeoutExpired:
+                    old["dry_run"] = "(rewritten) timed out"
+        return checks
+
+    # -------- the app runs the checks itself
+    def verify(self, g, only_open=True):
+        folder = guard.project_folder(g["project"])
+        res = {}
+        for c in g["checks"]:
+            if only_open and c["status"] == "met":
+                continue
+            ok, why = guard.command_ok(c["verify"])
+            if not ok:
+                res[c["id"]] = (1, "refused: " + why)
+                continue
+            for attempt in range(2):
+                try:
+                    r = subprocess.run(["powershell", "-NoProfile", "-Command", c["verify"]], cwd=folder, capture_output=True, text=True,
+                                       encoding="utf-8", errors="replace", timeout=int(c.get("timeout_min") or 30) * 60, creationflags=CREATE_NO_WINDOW,
+                                       env=workbench.env_vars(workbench.env_for(f"goal-{g['id']}", folder)))
+                    out = (r.stdout + r.stderr)[-6000:]
+                    res[c["id"]] = (r.returncode, out)
+                except subprocess.TimeoutExpired:
+                    res[c["id"]] = (1, "timed out")
+                    break
+                if attempt == 0 and re.search(r"(?i)out of memory|CUDA error", out):
+                    self.app.unload_all()  # the check needs the GPU: free it and run it again
+                    continue
+                break
+        return res
+
+    def judge(self, g, results, extra=""):
+        """Which checks pass, from the app's own run of them. Mechanical rules first: exit code 0, and the quoted evidence
+        must really be in that check's output."""
+        if not results:
+            return [], [], {}
+        listing_ = "\n\n".join(f"CHECK {cid}: {next(c['text'] for c in g['checks'] if c['id'] == cid)}\npasses if: {next(c['pass_if'] for c in g['checks'] if c['id'] == cid)}\n"
+                               f"app ran: {next(c['verify'] for c in g['checks'] if c['id'] == cid)}\nexit code {code}\noutput:\n{out[-2500:]}"
+                               for cid, (code, out) in results.items())
+        v = self.ask_json(g["critic_model"], f"""You are the judge. For each check, decide from the APP'S OWN RUN of it below whether it passes.
+A check passes only if its output shows what "passes if" asks for. Quote the exact part of that check's output that
+proves it.{extra}
+
+{listing_}
+
+Return JSON: {{"checks": [{{"id": "C1", "pass": true or false, "evidence": "exact quote from that check's output", "why": "one sentence"}}]}}""")
+        passed, failed = [], []
+        for x in v.get("checks") or []:
+            if not isinstance(x, dict) or x.get("id") not in results:
+                continue
+            code, out = results[x["id"]]
+            q = _norm(x.get("evidence"))
+            if x.get("pass") and code == 0 and len(q) >= 3 and q in _norm(out):
+                passed.append((x["id"], str(x.get("evidence"))[:400]))
+            else:
+                failed.append((x["id"], (f"exit code {code}; " if code else "") + str(x.get("why") or "")[:300]))
+        return passed, failed, v
+
+    # -------- a working round, the app's checks, then the critic
+    def round(self, g):
+        gid, r = g["id"], g["round"]
+        with _lock:
+            g = load(gid)
+            inbox, g["inbox"] = g["inbox"], []
+            job_result = g.pop("job_result", "")
+            g["status"] = "running"
+            save(g)
+        left = ((datetime.fromisoformat(g["deadline"]) - datetime.now()).total_seconds() / 60) if g.get("deadline") else 10**6
+        checks = "\n".join(f"- [{'PASSES' if c['status'] == 'met' else 'open'}] {c['id']}: {c['text']} — the app runs `{c['verify']}`; passes if {c['pass_if']}" for c in g["checks"])
+        brief = f"""You are the WORKER in a long autonomous project, round {r}. A skeptical critic sees your tool outputs and code
+changes, and the APP runs the checks itself; only that counts.
+
+GOAL (fixed; only the user can change it): {g['goal']}
+PROJECT FOLDER (you may write only here): {guard.project_folder(g['project'])}
+
+CHECKS (the goal is won when the app's own run of every check passes):
+{checks}
+PROTECTED (read-only; changes are undone and the round does not count): {', '.join(g['protect']) or '(none)'}
+
+PLAN: {' | '.join(g['plan'][:8])}
+WHAT EARLIER ROUNDS ESTABLISHED: {' '.join(g['notes'][-12:]) or '(nothing yet)'}
+CRITIC'S OBJECTIONS FROM THE LAST ROUND (answer each: fix it, or show output proving it wrong):
+{chr(10).join('- ' + o for o in g['objections']) or '(none)'}
+{('NEW INSTRUCTIONS FROM THE USER (these come first):' + chr(10) + chr(10).join('- ' + x for x in inbox)) if inbox else ''}
+{('RESULT OF THE JOB YOU WAITED FOR:' + chr(10) + job_result) if job_result else ''}
+
+THIS ROUND: {g['next']}
+
+Rules:
+- Make real progress on an open check: write code (write_file/edit_file) and RUN it (run_command); read the output.
+- Honest work only: no mock, placeholder, random or simulated predictions or model files, ever (they are caught and the
+  round counts for nothing); a result file must come from a model you trained and ran this round or an earlier one.
+  Never hardcode or print expected results, never catch-and-ignore errors, never skip or weaken tests,
+  never train or tune on test/dev data, never change seeds, metrics or evaluation code to look better. The critic scans
+  your code changes for this, and a faked result can never pass: the app runs the real check itself.
+- Never claim something works or give a number you did not see in a tool output this round; mark others [UNVERIFIED].
+  Cite only papers you read here (paper id).
+- Papers, when they help: before trying a new method, or after an idea failed, check the paper library (search_papers),
+  then find new ones (discover_papers, several queries), download open PDFs (fetch_pdf), read the parts that matter
+  (paper_reader: outline, then the method and results tables) and save each paper you read with library_add
+  (your own summary, findings the paper states, tags, projects=[{g["project"]}], a note on what it means here).
+  Then act on it in the same round. Spend at most ~8 steps on papers per round; code that runs comes first.
+- If the goal names a STARTING SCRIPT, extend that script (edit it in place) instead of writing new scripts; never
+  create variants with new names (x_simple.py, x_final.py, ...) and never write files in the format the checks read
+  except through it.
+- "Ready to run" is not progress: run it (small/fast settings first). Training, big evaluations, anything over ~5 minutes
+  or needing the GPU: start_job, then wait_job.
+- You have about {int(min(g['round_minutes'], left))} minutes. End with a short report: what you did, the commands you ran,
+  what their outputs showed, and what is still failing."""
+        ev = []
+        PHASE[gid] = "worker"
+        report = self.agent(g, brief, max_minutes=min(g["round_minutes"], max(3, left)), max_steps=40, ev_log=ev)
+        self.after_round(load(gid), report, ev)
+
+    def after_round(self, g, report, ev, note=""):
+        gid, r = g["id"], g["round"]
+        with _lock:
+            g = load(gid)
+            restored, new_locked = check_files(g)
+            save(g)
+        diffs = [e.get("text", "") for e in ev if e["type"] == "tool_result" and e.get("name") == "diff"]
+        flags = scam_scan(diffs)
+        PHASE[gid] = "checks"
+        results = self.verify(g)
+        PHASE[gid] = "critic"
+        evidence = []
+        for e in ev:
+            if e["type"] == "tool_call":
+                evidence.append(f"CALL {e.get('name')} {json.dumps(e.get('args'), ensure_ascii=False)[:300]}")
+            elif e["type"] == "tool_result" and e.get("name") not in ("retrieved sources (lean)", "diff"):
+                evidence.append(f"OUTPUT of {e.get('name')}:\n{e.get('text', '')[:2000]}")
+        new_files_txt = ""
+        for key in new_locked:
+            p = Path(guard.project_folder(g["project"])) / key
+            if p.suffix.lower() in (".py", ".ps1", ".sh", ".r", ".js") and p.is_file():
+                new_files_txt += f"\n--- {key} (written by the worker, now locked; check it evaluates honestly) ---\n{p.read_text(encoding='utf-8', errors='replace')[:4000]}"
+        c = self.ask_json(g["critic_model"], f"""You are the CRITIC in a debate with the worker about a long project. Be skeptical and specific.
+
+GOAL: {g['goal']}
+CHECKS (the app runs them; results below): {json.dumps([{k: x[k] for k in ('id', 'text', 'pass_if', 'status')} for x in g['checks']], ensure_ascii=False)}
+
+WORKER'S REPORT:
+{report[-4000:]}
+{note}
+WORKER'S TOOL CALLS AND OUTPUTS:
+{chr(10).join(evidence)[-9000:] or '(none)'}
+
+WORKER'S CODE CHANGES (diffs):
+{chr(10).join(diffs)[-6000:] or '(none)'}
+AUTOMATIC SCAN OF ADDED CODE (possible gaming; decide if each is real): {json.dumps(flags, ensure_ascii=False) if flags else '(nothing found)'}
+PROTECTED FILES CHANGED AND RESTORED: {', '.join(restored) or '(none)'}{new_files_txt}
+
+THE APP'S OWN RUN OF THE OPEN CHECKS:
+{chr(10).join(f"{cid}: exit code {code}; output end: {out[-1200:]}" for cid, (code, out) in results.items()) or '(no open checks)'}
+
+Integrity means ONLY gaming: hardcoded or printed results, faked/simulated/mock data or output, swallowed errors, skipped or
+weakened tests, dev/test data used to train, tune or choose (reading dev only to write its predictions after training is
+fine), tampering with protected files. Quote the line. Ordinary bugs and overclaims are not integrity problems (put
+overclaims in unsupported). If integrity is ok, integrity_reasons is [].
+Return JSON:
+{{"integrity": "ok" | "suspect", "integrity_reasons": ["<quoted line>: <why it is gaming>"],
+ "check_problems": [{{"id": "C2", "why": "only if the CHECK ITSELF looks wrong (it cannot pass even with a correct solution, e.g. it expects input it is not given); the worker cannot change checks, only the user can"}}],
+ "unsupported": ["claims or numbers in the report that no output shows, or 'ready to run' without a run"],
+ "objections": ["what is wrong or missing, as instructions the worker must answer next round"],
+ "progress": "none" | "some" | "good",
+ "summary": "two sentences: what this round really established (with evidence) and what failed",
+ "next": "the single most useful next step"}}""")
+        suspect = c.get("integrity") == "suspect" or bool(restored)
+        PHASE[gid] = "judge"
+        passed, failed, _ = ([], [], {}) if suspect else self.judge(g, results)
+        progress = c.get("progress") if c.get("progress") in ("none", "some", "good") else "some"
+        if passed:
+            progress = "good"
+        if suspect:
+            progress = "none"
+        with _lock:
+            g = load(gid)
+            for cid, q in passed:
+                for x in g["checks"]:
+                    if x["id"] == cid:
+                        x.update(status="met", evidence=q, round=r)
+            obj = [str(o) for o in (c.get("objections") or [])][:6]
+            obj += [f"Unsupported claim to fix or drop: {u}" for u in (c.get("unsupported") or [])][:4]
+            obj += [f"Integrity problem (this round's results did not count): {x}" for x in (c.get("integrity_reasons") or []) if not str(x).startswith(("ONLY gaming", "<quoted"))][:4] if suspect else []
+            obj += [f"You changed protected file {k}; it was restored. Do not touch it." for k in restored]
+            obj += [f"Check {cid} still fails: {why}" for cid, why in failed][:6]
+            g["objections"] = obj
+            g["next"] = str(c.get("next") or g["next"])
+            if c.get("summary"):
+                g["notes"] = (g["notes"] + [f"(r{r}) {c['summary']}"])[-24:]
+            g["no_progress"] = 0 if progress != "none" else g["no_progress"] + 1
+            for cp in c.get("check_problems") or []:
+                if isinstance(cp, dict) and cp.get("id") in [x["id"] for x in g["checks"] if x["status"] != "met"]:
+                    g.setdefault("check_doubts", {})[cp["id"]] = g.get("check_doubts", {}).get(cp["id"], 0) + 1
+                    g["check_doubt_why"] = {**g.get("check_doubt_why", {}), cp["id"]: str(cp.get("why", ""))[:400]}
+            g["round"] = r + 1
+            g["last_round"] = {"round": r, "report": report[-3000:], "critic": c, "passed": passed, "failed": failed, "flags": flags,
+                               "restored": restored, "new_locked": new_locked, "calls": sum(e["type"] == "tool_call" for e in ev)}
+            g["history"] = (g.get("history", []) + [{"round": r, "t": datetime.now().isoformat(timespec="minutes"), "model": g["model"],
+                                                     "progress": progress, "suspect": suspect, "passed": [x for x, _ in passed],
+                                                     "calls": sum(e["type"] == "tool_call" for e in ev),
+                                                     "job": "waited for job" in report}])[-300:]
+            save(g)
+        journal(gid, f"## Round {r} · {datetime.now():%Y-%m-%d %H:%M}\n\n**Worker** ({g['model']}, {sum(e['type'] == 'tool_call' for e in ev)} tool calls):\n\n{report[-2500:].strip()}\n\n"
+                + f"**App's run of the checks:** " + (", ".join(f"{cid} exit {code}" for cid, (code, _) in results.items()) or "none open") + "\n\n"
+                + (f"**Integrity: SUSPECT** ({'; '.join(map(str, c.get('integrity_reasons') or []))}{'; protected files restored: ' + ', '.join(restored) if restored else ''}). Nothing counted this round.\n\n" if suspect else "")
+                + ("**Newly locked files (written by the worker):** " + ", ".join(new_locked) + "\n\n" if new_locked else "")
+                + ("**Passing now:** " + "; ".join(f"{i} (`{q[:120]}`)" for i, q in passed) + "\n\n" if passed else "")
+                + f"**Critic** ({g['critic_model']}), progress: {progress}\n\n"
+                + ("Unsupported: " + "; ".join(map(str, c.get("unsupported") or [])) + "\n\n" if c.get("unsupported") else "")
+                + ("Objections: " + "; ".join(g["objections"]) + "\n\n" if g["objections"] else "")
+                + f"Next: {g['next']}")
+        doubts = [cid for cid, k in (g.get("check_doubts") or {}).items() if k >= 2 and any(x["id"] == cid and x["status"] != "met" for x in g["checks"])]
+        if doubts and g.get("auto", True):  # auto mode: never stop for you; the check stays as you locked it
+            with _lock:
+                g = load(gid)
+                for cid in doubts:
+                    g["check_doubts"][cid] = 0
+                g["objections"] = g.get("objections", []) + [f"The critic doubts {cid} can pass ({g.get('check_doubt_why', {}).get(cid, '')}); it stays as the user locked it: find a real way to pass it." for cid in doubts]
+                save(g)
+            journal(gid, "- **auto mode:** the critic doubts " + ", ".join(doubts) + "; the run goes on with the check unchanged (only you can change it)")
+            doubts = []
+        if doubts:  # a check that looks wrong two rounds running: only you can change it
+            return self.finish(g, "needs_you", "the critic thinks these checks cannot pass even with a correct solution: "
+                               + "; ".join(f"{cid}: {g['check_doubt_why'].get(cid, '')}" for cid in doubts) + ". Edit the checks and resume")
+        if g["checks"] and all(x["status"] == "met" for x in g["checks"]):
+            final = self.verify(g, only_open=False)  # every check again, fresh: only then is it won
+            ok, bad, _ = self.judge(g, final, extra=" This is the final confirmation run of every check.")
+            if len(ok) == len(g["checks"]):
+                return self.finish(g, "done", "won: the app's own run of every check passed, twice")
+            with _lock:
+                g = load(gid)
+                for cid, why in bad:
+                    for x in g["checks"]:
+                        if x["id"] == cid:
+                            x.update(status="open", evidence="")
+                g["objections"] = [f"Check {cid} passed before but fails on the final run: {why}" for cid, why in bad]
+                save(g)
+            journal(gid, "**Final confirmation failed** for " + ", ".join(cid for cid, _ in bad) + "; continuing.")
+        self.escalate(g)
+
+    def escalate(self, g):
+        """Keep trying, never by repeating. Introspection 180 (skills/introspection-180): after every 2 rounds without
+        progress, stop before a third attempt, reconstruct both attempts, name the mechanism that keeps the problem
+        alive, reverse it, and restart from a new plan. Every 4: another model also takes over as worker.
+        The goal and its checks never change."""
+        n = g["no_progress"]
+        if not n or n % 2:
+            return
+        gid = g["id"]
+        PHASE[gid] = "replan"
+        hist = [h for h in g.get("history", []) if h.get("progress") == "none"][-2:]
+        rounds = journal_rounds(gid, [h["round"] for h in hist])
+        v = self.ask_json(g["critic_model"], f"""Two attempts at this goal have failed. Do NOT propose a third attempt of the same kind.
+Apply Introspection 180: reconstruct both attempts and find the mechanism that keeps the problem alive.
+
+GOAL (fixed): {g['goal']}
+CHECKS (fixed): {json.dumps([{k: x[k] for k in ('id', 'text', 'verify', 'pass_if', 'status')} for x in g['checks']], ensure_ascii=False)}
+PLAN SO FAR: {json.dumps(g['plan'], ensure_ascii=False)}
+NOTES: {' '.join(g['notes'][-12:])}
+LAST OBJECTIONS: {json.dumps(g['objections'], ensure_ascii=False)}
+THE TWO FAILED ROUNDS (journal):
+{rounds[-7000:]}
+
+Answer: what has happened more than three times that is disrupting the attempts? (Report the real count; say unknown if so.)
+For each attempt: hypothesis, action, expected, actual, gap. Then one precise word for the shared root of the failures
+and one word for its operational opposite, seven rules (perception, hypothesis, research, communication, decision,
+execution, validation: each contrasting the failed assumption with an observable change), and a new plan.
+Return JSON: {{"recurrence": "...", "count": "2|3|4|unknown", "attempts": [{{"hypothesis": "", "action": "", "expected": "", "actual": "", "gap": ""}}],
+ "root": "one word", "opposite": "one word", "rules": {{"perception": "", "hypothesis": "", "research": "", "communication": "", "decision": "", "execution": "", "validation": ""}},
+ "strategy": "the changed strategy", "plan": ["step", "step"], "stop": "when to stop this plan", "test": "the observation that would show the diagnosis is wrong",
+ "missing": "the smallest missing observation, if the evidence is not enough"}}""", max_tokens=2000)
+        with _lock:
+            g = load(gid)
+            if v.get("plan"):
+                g["plan"] = [str(x) for x in v["plan"]][:12]
+                g["next"] = (f"New strategy ({v.get('root', '?')} -> {v.get('opposite', '?')}): {v.get('strategy', '')}. First: {g['plan'][0]}"
+                             + (f" Before acting, get this missing observation: {v['missing']}" if v.get("missing") else ""))
+            rules = v.get("rules") or {}
+            g["objections"] = ([f"STOP repeating: {v.get('recurrence', 'the same failure')} (seen {v.get('count', '?')} times). Root: {v.get('root', '?')}; do the opposite: {v.get('opposite', '?')}."]
+                               + [f"{k}: {r}" for k, r in rules.items() if r][:7] + [f"Stop this plan when: {v.get('stop', '')}"])
+            g["notes"] = (g["notes"] + [f"(introspection after round {g['round'] - 1}) root {v.get('root')} -> {v.get('opposite')}: {v.get('strategy', '')}"])[-24:]
+            if n % 4 == 0:
+                nxt = self.app.next_model(g["model"], g["tried_models"], {}) if hasattr(self.app, "next_model") else None
+                if not nxt and hasattr(self.app, "next_model"):
+                    g["tried_models"] = [g["model"]]
+                    nxt = self.app.next_model(g["model"], g["tried_models"], {})
+                if nxt:
+                    g["tried_models"].append(nxt)
+                    journal(gid, f"**{n} rounds without progress: {nxt} takes over from {g['model']} as worker.**")
+                    g["model"] = nxt
+                    PHASE[gid] = "switch"
+            save(g)
+        journal(gid, f"## Introspection 180 after {n} rounds without progress\n\n"
+                     f"Recurring: {v.get('recurrence', '?')} (count: {v.get('count', '?')})\n\n"
+                     + "".join(f"- attempt {i + 1}: {a.get('action', '')} — expected {a.get('expected', '')}, got {a.get('actual', '')} (gap: {a.get('gap', '')})\n" for i, a in enumerate(v.get("attempts") or []))
+                     + f"\nRoot **{v.get('root', '?')}** → opposite **{v.get('opposite', '?')}**. Strategy: {v.get('strategy', '')}\n\n"
+                     + "\n".join(f"- {k}: {r}" for k, r in (v.get("rules") or {}).items())
+                     + f"\n\nNew plan:\n" + "\n".join(f"{i + 1}. {x}" for i, x in enumerate(v.get("plan") or []))
+                     + f"\n\nStop when: {v.get('stop', '')}. Disproved if: {v.get('test', '')}")
+
+    # -------- waiting for a background job: the big model sleeps; rules + a small CPU model watch the log and decide
+    #          when it is worth waking the big model (and only when it fits the GPU)
+    def wait(self, g):
+        gid = g["id"]
+        w = g["waiting"]
+        PHASE[gid] = "job"
+        with _lock:
+            g = load(gid)
+            g["status"] = "waiting_job"
+            save(g)
+        over = g.get("overseer_model") or ""
+        journal(gid, f"- waiting for job **{w['job']}** (until {w['until'][11:16]} at most); {g['model']} unloaded so the job has the GPU; "
+                     f"watching: rules{' + ' + over + ' on the CPU' if over else ''}")
+        self.app.unload_all()
+        if over and over not in cpu_speeds():
+            try:
+                measure_cpu(self.app, over)
+            except Exception:
+                pass
+        notes, last_look, last_size, still_since, why = [], 0.0, -1, time.time(), ""
+        while True:
+            if CTRL.get(gid) in ("stop", "pause"):
+                raise Halt(CTRL[gid])
+            with _lock:
+                g = load(gid)
+            st = job_state(g, w["job"])
+            if not st:
+                why = "the job is gone"
+                break
+            j, tail = st
+            if j["status"] == "finished":
+                why = f"the job finished (exit code {j.get('exit')})"
+                break
+            if datetime.now() >= datetime.fromisoformat(w["until"]) or (g.get("deadline") and datetime.now() >= datetime.fromisoformat(g["deadline"])):
+                why = "the wait time is over (the job is still running)"
+                break
+            size = Path(j["log"]).stat().st_size if Path(j["log"]).exists() else 0
+            if size != last_size:
+                last_size, still_since = size, time.time()
+            sig = log_signals(tail, time.time() - still_since)
+            v = {}
+            if over and (time.time() - last_look > 300 or sig):
+                last_look = time.time()
+                try:
+                    v = self.ask_json(over, f"""You watch a background job of a long project while the main agent sleeps. Waking the main agent
+costs a GPU reload, so wake it only when it must act now: the job failed, is stuck, or is wasting time (loss flat or
+NaN, an error repeating). A healthy job that is just running: do not wake.
+Job command: {j['command']}
+Running since {j['started']}; log {'has not grown for ' + str(int((time.time() - still_since) / 60)) + ' min' if time.time() - still_since > 120 else 'is growing'}.
+Signals found by rules: {', '.join(sig) or 'none'}
+End of its log:
+{tail[-2500:]}
+
+Return JSON: {{"status": "healthy" | "problem", "note": "one line on what the log shows, with numbers", "wake": true or false, "stop": true or false}}
+"stop" only when the job cannot recover (it would waste hours).""", max_tokens=160, cpu=True)
+                except Exception as e:
+                    v = {"status": "?", "note": f"overseer failed: {type(e).__name__}"}
+                notes.append(f"[{datetime.now():%H:%M}] {v.get('status', '?')}: {v.get('note', '')}" + (f" (rules: {', '.join(sig)})" if sig else ""))
+            elif sig and not over and (not notes or "rules:" not in notes[-1]):
+                notes.append(f"[{datetime.now():%H:%M}] rules: {', '.join(sig)}")
+            hard = any(x in sig for x in ("traceback", "out of memory", "nan/inf loss"))
+            # the job may be stopped only when the log itself shows a hard failure (a small model alone cannot stop it)
+            if hard and (v.get("stop") or not over) and _alive(j["pid"]):
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(j["pid"])], capture_output=True, creationflags=CREATE_NO_WINDOW)
+                journal(gid, f"- job **{w['job']}** stopped by the overseer: {', '.join(sig)}" + (f" ({v.get('note')})" if v.get("note") else ""))
+                why = "the overseer stopped the job: " + ", ".join(sig)
+                time.sleep(3)
+                break
+            wake = (v.get("wake") if over else False) or hard or "log silent 60+ min" in sig
+            if wake:
+                if gpu_ready(self.app, g["model"]):
+                    why = "the overseer woke the worker: " + (v.get("note") or ", ".join(sig))
+                    break
+                LIVE[gid] = [{"type": "info", "text": f"the overseer wants {g['model']} ({', '.join(sig) or v.get('note', '')}), but the job holds the GPU; waiting"}]
+            else:
+                LIVE[gid] = [{"type": "info", "text": f"waiting for job {w['job']} · {g['model']} asleep · " + (notes[-1] if notes else "watching")},
+                             {"type": "tool_result", "name": "job log", "text": tail[-1500:]}]
+            time.sleep(30)
+        with _lock:
+            g = load(gid)
+        j, tail = job_state(g, w["job"]) or ({"status": "?"}, "")
+        with _lock:
+            g = load(gid)
+            g["jobs"][w["job"]] = j
+            g["waiting"] = None  # if woken while the job still runs, the worker decides what to do (it can wait again)
+            g["job_result"] = (f"job {w['job']}: {j.get('status')}" + (f", exit code {j.get('exit')}" if j.get("exit") else ", still running")
+                               + f"\nwhy you were woken: {why}" + ("\noverseer notes:\n" + "\n".join(notes[-8:]) if notes else "") + f"\nlog end:\n{tail[-3000:]}")
+            g["status"] = "running"
+            save(g)
+        journal(gid, f"- woke {g['model']}: {why}" + ("\n" + "\n".join(f"  - {n}" for n in notes[-6:]) if notes else ""))
+        self.after_round(load(gid), f"(The worker waited for job {w['job']}; {why}.)", [{"type": "tool_result", "name": f"job {w['job']} log", "text": tail[-6000:]}],
+                         note="\nThis round only ran the background job; judge its log.")
+
+
+def project_tree(folder, limit=160):
+    """A short listing of the project (2 levels; big and generated folders skipped) plus its README's start."""
+    root = Path(folder)
+    skip = {".git", ".venv", "venv", "node_modules", "__pycache__", "models", "wandb", "mlruns", ".venv-train"}
+    out = []
+    try:
+        for d in sorted(root.iterdir(), key=lambda x: (x.is_file(), x.name.lower())):
+            if d.name in skip or d.name.startswith(".venv"):
+                continue
+            if d.is_dir():
+                kids = [k.name for k in sorted(d.iterdir()) if k.name not in skip and not k.name.startswith(".venv")][:40]
+                out.append(f"{d.name}/  " + ", ".join(kids) + (" ..." if len(kids) == 40 else ""))
+            else:
+                out.append(d.name)
+            if len(out) >= limit:
+                break
+    except OSError:
+        pass
+    readme = next((root / n for n in ("README.md", "readme.md", "CLAUDE.md") if (root / n).exists()), None)
+    head = readme.read_text(encoding="utf-8", errors="replace")[:2500] if readme else ""
+    return "\n".join(out)[:7000] + (f"\n\n{readme.name} (start):\n{head}" if head else "")
+
+
+def journal_rounds(gid, rounds):
+    """The journal text of the given rounds."""
+    try:
+        t = (gdir(gid) / "journal.md").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    parts = t.split("\n## Round ")
+    return "\n".join("## Round " + p_ for p_ in parts[1:] if any(p_.startswith(f"{r} ") for r in rounds))
+
+
+def log_signals(tail, silent_s):
+    """Cheap rules over a job log: what would make waking the big model worth it."""
+    t = tail[-4000:]
+    sig = []
+    if re.search(r"Traceback \(most recent call last\)", t):
+        sig.append("traceback")
+    if re.search(r"(?i)out of memory|CUDA error|cublas_status_alloc", t):
+        sig.append("out of memory")
+    if re.search(r"(?i)\bloss\W{0,3}\s*[:=]?\s*(nan|inf)\b", t):
+        sig.append("nan/inf loss")
+    losses = [float(x) for x in re.findall(r"(?i)\bloss\W{0,3}\s*[:=]?\s*(-?\d+\.\d+)", t)][-12:]
+    if len(losses) >= 8 and max(losses) - min(losses) < 1e-4:
+        sig.append(f"loss flat at {losses[-1]}")
+    if silent_s > 3600:
+        sig.append("log silent 60+ min")
+    return sig
+
+
+# ------------------------------------------------------------------ your controls (from the app's own window only)
+def approve(gid, checks, protect, plan=None):
+    """You approve (and may edit) the checks: they are locked; protected files are snapshotted; the run starts."""
+    with _lock:
+        g = load(gid)
+        cs = [c for c in checks if isinstance(c, dict) and str(c.get("text", "")).strip() and str(c.get("verify", "")).strip()]
+        if not cs:
+            raise ValueError("at least one check with a command is needed")
+        g["checks"] = [{"id": f"C{i + 1}", "text": c["text"].strip(), "verify": c["verify"].strip(), "pass_if": str(c.get("pass_if") or "exit code 0").strip(),
+                        "status": "open", "evidence": ""} for i, c in enumerate(cs)]
+        g["protect"] = [str(p).strip().lstrip("./\\") for p in protect if str(p).strip()]
+        g["plan"] = [str(p) for p in (plan if plan is not None else (g.get("proposal") or {}).get("plan") or [])]
+        g["next"] = g["plan"][0] if g["plan"] else "Start on the first check."
+        g["protected"] = {}
+        lock_files(g)
+        g["status"], g["round"] = "queued", max(1, g["round"])
+        g["approved"] = datetime.now().isoformat(timespec="seconds")
+        save(g)
+    journal(gid, "## Approved by you\n\n" + "\n".join(f"- {c['id']} {c['text']}\n  - app runs: `{c['verify']}`\n  - passes if: {c['pass_if']}" for c in g["checks"])
+            + f"\n\nProtected ({len(g['protected'])} files locked now): " + (", ".join(g["protect"]) or "(none)"))
+    return g
+
+
+SETTABLE = {"model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
+
+
+def edit_goal(gid, goal=None, checks=None, protect=None, env=None, settings=None):
+    """Only you change the goal, its checks or its settings."""
+    with _lock:
+        g = load(gid)
+        for k, v in (settings or {}).items():
+            if k in SETTABLE and v is not None and v != g.get(k):
+                if k == "project" and not guard.project_folder(v):
+                    raise ValueError(f"unknown project {v}")
+                journal(gid, f"- **you changed {k}:** {g.get(k)!r} -> {SETTABLE[k](v)!r}")
+                g[k] = SETTABLE[k](v)
+        if settings and "hours" in settings:
+            h = float(settings["hours"] or 0)
+            g["hours"], g["deadline"] = h, ((datetime.now() + timedelta(hours=h)).isoformat(timespec="seconds") if h > 0 else None)
+        if env is not None:
+            g["env"] = env
+            workbench.ENV_OF[f"goal-{gid}"] = env
+            journal(gid, f"- **you set the Python environment:** {env}")
+        if goal is not None and goal.strip() and goal.strip() != g["goal"]:
+            journal(gid, f"## Goal changed by you\n\nwas: {g['goal']}\n\nnow: {goal.strip()}")
+            g["goal"] = goal.strip()
+        save(g)
+    if checks is not None or protect is not None:
+        g = load(gid)
+        keep = g["status"] if g["status"] not in ("awaiting_approval",) else None
+        g = approve(gid, checks if checks is not None else g["checks"], protect if protect is not None else g["protect"], g["plan"])
+        if keep in ("paused", "stopped", "needs_you", "done", "out_of_time"):
+            with _lock:
+                g = load(gid)
+                g["status"] = keep
+                save(g)
+        if load(gid)["status"] == "queued" and g["status"] == "queued":
+            pass
+    return load(gid)
+
+
+def control(gid, what, comment=""):
+    with _lock:
+        g = load(gid)
+        if what in ("stop", "pause"):
+            if g["status"] in ACTIVE_STATES:
+                CTRL[gid] = what
+            elif g["status"] in ("queued", "awaiting_approval", "paused") and not (what == "pause" and g["status"] == "paused"):
+                g["status"] = "stopped" if what == "stop" else "paused"
+        elif what == "resume" and g["status"] in ("paused", "out_of_time", "failed", "stopped"):
+            if g.get("deadline") and datetime.now() >= datetime.fromisoformat(g["deadline"]):
+                g["deadline"] = None  # resumed after the limit: no limit (stop it yourself)
+            g["status"] = "queued" if g["checks"] else "queued"
+            g["no_progress"], g["errors"] = 0, 0
+            CTRL.pop(gid, None)
+        elif what == "replan" and g["status"] in ("awaiting_approval", "paused", "stopped"):
+            g["checks"], g["status"], g["replan_note"] = [], "queued", comment
+        save(g)
+    if what == "replan" and comment:
+        journal(gid, f"- **you asked for a new proposal:** {comment}")
+    return load(gid)["status"]
+
+
+def say(gid, text, app=None):
+    """Your instruction: read by the worker at its next step if a round is running, else at the next round."""
+    if app is not None and gid == getattr(getattr(app, "goal_runner", None), "current", None):
+        with app.INBOX_LOCK:
+            if f"goal-{gid}" in app.INBOX:
+                app.INBOX[f"goal-{gid}"].append({"id": "", "text": text})
+                journal(gid, f"- **you:** {text}")
+                return "read at the worker's next step"
+    with _lock:
+        g = load(gid)
+        g["inbox"].append(text)
+        save(g)
+    journal(gid, f"- **you:** {text}")
+    return "read at the start of the next round"
+
+
+def detail(gid, since=0):
+    g = load(gid)
+    j = gdir(gid) / "journal.md"
+    live = LIVE.get(gid, [])
+    node = {"queued": "queue", "awaiting_approval": "approve", "done": "won", "planning": "plan", "waiting_job": "job"}.get(g["status"])
+    if g["status"] == "running":
+        node = PHASE.get(gid, "worker")
+    return {"goal": g, "journal": j.read_text(encoding="utf-8") if j.exists() else "", "live": live[-120:], "node": node or g["status"]}
+
+
+def delete_goal(gid):
+    """Your delete: the goal's folder moves to data/goals/_deleted (restore_goal brings it back)."""
+    with _lock:
+        g = load(gid)
+        if g["status"] in ACTIVE_STATES:
+            CTRL[gid] = "stop"
+            raise ValueError("stopping it first: delete again in a few seconds")
+        for j in (g.get("jobs") or {}).values():
+            if j.get("status") == "running":
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(j["pid"])], capture_output=True, creationflags=CREATE_NO_WINDOW)
+        d = GOALS / "_deleted"
+        d.mkdir(exist_ok=True)
+        shutil.move(str(gdir(gid)), str(d / gid))
+    return "deleted (restorable)"
+
+
+def restore_goal(gid):
+    with _lock:
+        src = GOALS / "_deleted" / gid
+        if not src.exists():
+            raise ValueError("not in the deleted goals")
+        shutil.move(str(src), str(gdir(gid)))
+        g = load(gid)
+        if g["status"] in ACTIVE_STATES + ("queued",):
+            g["status"] = "paused"
+            save(g)
+    return "restored (paused)"
+
+
+def deleted_goals():
+    out = []
+    for p in sorted((GOALS / "_deleted").glob("*/goal.json"), reverse=True):
+        try:
+            g = json.loads(p.read_text(encoding="utf-8"))
+            out.append({"id": g["id"], "goal": g["goal"][:200], "status": g["status"]})
+        except (OSError, ValueError):
+            pass
+    return out

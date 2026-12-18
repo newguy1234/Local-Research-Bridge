@@ -1,0 +1,20 @@
+{
+ "name": "code-audit",
+ "description": "Audit research code: correctness review, leakage and benchmark-gaming audit, then a prioritised fix list.",
+ "phases": [
+  {
+   "name": "review",
+   "skill": "code-review",
+   "prompt": "Code to audit: {task}\nFind the files (search_files / list_dir / read_file) and review them for correctness bugs."
+  },
+  {
+   "name": "leakage",
+   "skill": "leakage-audit",
+   "prompt": "Code to audit: {task}\nAudit the same pipeline for data leakage and tuning on test."
+  },
+  {
+   "name": "fixes",
+   "prompt": "Review:\n{review}\nLeakage audit:\n{leakage}\nMerge into one prioritised fix list: severity | file:line | problem | fix. Note anything that changes an experimental control and needs the user's approval."
+  }
+ ]
+}

@@ -1,0 +1,21 @@
+{
+ "name": "lit-triage",
+ "description": "Triage a new topic: search online, review the collection, write notes on the top three papers.",
+ "phases": [
+  {
+   "name": "search",
+   "skill": "atlas-literature-search",
+   "prompt": "Topic: {task}\nFind and save the current literature."
+  },
+  {
+   "name": "review",
+   "skill": "atlas-collection-review",
+   "prompt": "Topic: {task}\nSearch results:\n{search}\nReview the collection(s) you just made."
+  },
+  {
+   "name": "notes",
+   "skill": "lit-note",
+   "prompt": "Topic: {task}\nReview:\n{review}\nPick the three papers to read first. Download their open PDFs (atlas_download_pdfs) and write a short note on each from what you can read (read_paper if in the library, otherwise the abstract, marked as such)."
+  }
+ ]
+}

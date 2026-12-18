@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+bridge.log
+data/browser_profile/
+data/backups/
+index/
+data/webview/
+data/overnight/*.ndjson
+data/tmp*/
+bridge_*.log
+data/agent_output/
+data/goals/
+data/terminal/
+# your own data (chats, memory, knowledge graph, goals, private filters) never goes public
+data/

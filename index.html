@@ -1,0 +1,944 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Local Research Bridge</title>
+<style>
+  :root { --bg:#1a1a19; --panel:#232321; --line:#3a3a37; --ink:#e8e6e1; --dim:#9b9a95; --faint:#6e6d68; --accent:#d97757; --ok:#7fb77e; --err:#e06c6c; --tool:#8fb3d9; }
+  * { box-sizing:border-box; }
+  html, body { height:100%; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:13.5px/1.55 "Cascadia Mono", "Cascadia Code", Consolas, "SF Mono", monospace; display:flex; flex-direction:column; }
+  header { display:flex; align-items:center; gap:18px; padding:8px 16px; border-bottom:1px solid var(--line); }
+  header .brand { color:var(--accent); font-weight:bold; }
+  nav button { background:none; border:0; color:var(--dim); font:inherit; padding:4px 8px; cursor:pointer; border-radius:4px; }
+  nav button.on { color:var(--ink); background:var(--panel); }
+  header .right { margin-left:auto; color:var(--faint); font-size:12px; }
+  .view { flex:1; overflow:auto; display:none; padding:16px 20px; }
+  .view.on { display:block; }
+  #chatView.on { display:flex; flex-direction:column; padding:0; }
+  #log { flex:1; overflow:auto; padding:16px 20px; }
+  .wrap { max-width:980px; margin:0 auto; }
+  .welcome { border:1px solid var(--accent); border-radius:8px; padding:10px 14px; margin-bottom:16px; }
+  .welcome b { color:var(--accent); }
+  .u { color:var(--dim); margin:14px 0 6px; white-space:pre-wrap; } .u::before { content:"> "; color:var(--faint); }
+  .a { white-space:pre-wrap; word-wrap:break-word; margin:4px 0; }
+  .a::before { content:"● "; color:var(--ink); }
+  .t { margin:4px 0; color:var(--ink); } .t::before { content:"● "; color:var(--tool); }
+  .t .n { color:var(--tool); font-weight:bold; }
+  details.r { margin:0 0 4px 2ch; color:var(--dim); white-space:pre-wrap; }
+  details.r summary { list-style:none; cursor:pointer; } details.r summary::before { content:"⎿  "; color:var(--faint); }
+  /* --- transcript, Claude-app style --- */
+  #log { font:14.5px/1.62 ui-sans-serif, system-ui, "Segoe UI", -apple-system, sans-serif; }
+  #log .meta, #log .ph, #log .fb { font-family:"Cascadia Mono", Consolas, monospace; }
+  .u { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:8px 14px; margin:22px 0 12px auto; width:fit-content; max-width:82%; color:var(--ink); }
+  .u::before { content:none; }
+  details.th { margin:8px 0; color:var(--dim); }
+  details.th > summary { cursor:pointer; list-style:none; display:inline-flex; gap:7px; align-items:center; font-size:13.5px; color:var(--dim); user-select:none; }
+  details.th > summary::before { content:"✻"; color:var(--accent); }
+  details.th > summary::after { content:"›"; display:inline-block; transition:transform .15s; color:var(--faint); }
+  details.th[open] > summary::after { transform:rotate(90deg); }
+  details.th > summary:hover { color:var(--ink); }
+  details.th.live .lbl, .work { background:linear-gradient(90deg, var(--faint) 0%, var(--ink) 45%, var(--faint) 90%); background-size:220% 100%;
+    -webkit-background-clip:text; background-clip:text; color:transparent; animation:shimmer 1.8s linear infinite; }
+  details.th.live > summary::before { animation:spin 2.4s linear infinite; display:inline-block; }
+  @keyframes shimmer { from { background-position:120% 0; } to { background-position:-120% 0; } }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  @keyframes blink { 50% { opacity:.25; } }
+  details.th .tb { margin:6px 0 4px 5px; padding:2px 0 2px 14px; border-left:2px solid var(--line); color:var(--faint); font-size:13px;
+    font-style:italic; white-space:pre-wrap; max-height:320px; overflow:auto; }
+  details.th.live .tb { max-height:150px; }
+  details.steps { margin:8px 0; border:1px solid var(--line); border-radius:10px; background:#1f1f1d; max-width:900px; }
+  details.steps > summary { list-style:none; cursor:pointer; padding:6px 12px; color:var(--dim); font-size:13px; user-select:none; }
+  details.steps > summary::before { content:"›"; display:inline-block; width:1em; transition:transform .15s; color:var(--faint); }
+  details.steps[open] > summary::before { transform:rotate(90deg); }
+  details.steps > summary:hover { color:var(--ink); }
+  details.steps .sl { border-top:1px solid var(--line); padding:4px 0; }
+  details.step > summary { list-style:none; cursor:pointer; display:flex; gap:10px; align-items:baseline; padding:2px 12px;
+    font:12.5px/1.6 "Cascadia Mono", Consolas, monospace; }
+  details.step > summary:hover { background:#262624; }
+  .step .ic { color:var(--tool); width:1.2em; text-align:center; flex:none; } .step .nm { color:var(--ink); flex:none; }
+  .step .ar { color:var(--dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; min-width:0; }
+  .step .st { color:var(--faint); white-space:nowrap; flex:none; }
+  .step.run .st::before { content:"● "; color:var(--accent); animation:blink 1s infinite; }
+  .step.ok .mk { color:var(--ok); } .step.bad .mk { color:var(--err); }
+  .step .args, .step pre.out { margin:2px 12px 6px 36px; padding:6px 10px; background:#151514; border-radius:6px; color:var(--dim);
+    font:12px/1.45 "Cascadia Mono", Consolas, monospace; white-space:pre-wrap; max-height:300px; overflow:auto; }
+  .step .args { color:var(--faint); }
+  .sl > details.th { margin:2px 12px; } .sl > details.th > summary { font-size:13px; }
+  .a.md { white-space:normal; } .a.md::before { content:none; }
+  .md p { margin:6px 0; } .md .mh { font-weight:600; color:var(--ink); margin:16px 0 6px; } .md .h1 { font-size:1.3em; } .md .h2 { font-size:1.17em; } .md .h3 { font-size:1.05em; }
+  .md code { font-family:"Cascadia Mono", Consolas, monospace; font-size:.88em; background:#2b2b29; padding:1px 5px; border-radius:4px; color:#e9c48a; }
+  .md .codeblk { border:1px solid var(--line); border-radius:8px; margin:10px 0; overflow:hidden; }
+  .md .cbh { display:flex; justify-content:space-between; padding:3px 10px; background:#262624; color:var(--faint); font-size:12px; }
+  .md pre { margin:0; padding:10px 12px; overflow:auto; background:#151514; } .md pre code { background:none; padding:0; color:var(--ink); font-size:12.5px; }
+  .md table.mdt { border-collapse:collapse; margin:10px 0; font-size:13px; display:block; overflow:auto; max-width:100%; }
+  .mdt th, .mdt td { border:1px solid var(--line); padding:5px 10px; text-align:left; vertical-align:top; } .mdt th { background:#262624; font-weight:600; }
+  .md ul, .md ol { margin:4px 0; padding-left:24px; } .md li { margin:2px 0; } .md a { color:var(--tool); }
+  .md blockquote { margin:6px 0; padding-left:12px; border-left:3px solid var(--line); color:var(--dim); } .md hr { border:0; border-top:1px solid var(--line); margin:12px 0; }
+  .cpy, .acopy { background:none; border:0; color:var(--faint); cursor:pointer; font:inherit; font-size:12px; padding:0; } .cpy:hover, .acopy:hover { color:var(--ink); }
+  .errbox { border:1px solid #6b3532; border-radius:8px; padding:6px 12px; margin:8px 0; color:#f0a8a4; background:#2a1d1c; white-space:pre-wrap; font-size:13.5px; }
+  .errbox b { color:var(--err); margin-right:6px; }
+  .turnfoot { color:var(--faint); font-size:12px; margin:2px 0 14px; display:flex; gap:12px; align-items:center; font-family:"Cascadia Mono", Consolas, monospace; }
+  .meta { color:var(--faint); font-size:12px; margin:2px 0 2px 2ch; }
+  .err { color:var(--err); }
+  .inputbox { margin:0 20px 6px; border:1px solid var(--line); border-radius:8px; display:flex; align-items:flex-start; padding:8px 10px; background:var(--panel); }
+  .inputbox:focus-within { border-color:var(--dim); }
+  .stopb { display:none; margin-left:8px; background:var(--panel); color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:1px 10px; font:inherit; font-size:12px; cursor:pointer; align-self:center; }
+  .stopb:hover { border-color:var(--err); color:var(--err); } body.busy .stopb { display:inline-block; }
+  .inputbox span { color:var(--dim); padding-right:8px; }
+  textarea { flex:1; background:none; border:0; outline:0; color:var(--ink); font:inherit; resize:none; min-height:22px; max-height:220px; }
+  .foot { display:flex; gap:14px; margin:0 22px 10px; color:var(--faint); font-size:12px; }
+  .foot b { color:var(--dim); font-weight:normal; }
+  .foot .tg { cursor:pointer; border-bottom:1px dotted var(--faint); } .foot .tg:hover { color:var(--accent); }
+  .foot select.fs { background:var(--bg); color:var(--dim); border:1px solid var(--line); border-radius:4px; padding:0 4px; font:inherit; font-size:12px; cursor:pointer; }
+  .foot select.fs:hover { color:var(--accent); border-color:var(--accent); }
+  #suggest { margin:0 20px; color:var(--dim); font-size:12px; }
+  #suggest div { padding:1px 6px; } #suggest .hl { color:var(--accent); }
+  input[type=text], input[type=number], select { background:var(--panel); color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:5px 8px; font:inherit; }
+  button.b { background:var(--panel); color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:4px 10px; font:inherit; cursor:pointer; }
+  button.b:hover { border-color:var(--accent); }
+  .row { display:flex; gap:8px; align-items:center; margin:8px 0; flex-wrap:wrap; }
+  .card { border:1px solid var(--line); border-radius:8px; padding:8px 12px; margin:8px 0; }
+  .card .ti { color:var(--ink); } .card .su { color:var(--dim); font-size:12px; margin-top:3px; }
+  .tag { color:var(--accent); font-size:12px; }
+  h3 { color:var(--accent); font-weight:normal; margin:18px 0 6px; font-size:13.5px; }
+  .k { color:var(--faint); }
+  .ap { border:1px solid var(--accent); border-radius:8px; padding:8px 12px; margin:6px 0; white-space:pre-wrap; }
+  .ap pre { max-height:300px; overflow:auto; margin:6px 0; color:var(--dim); }
+  .fb { margin:0 0 6px 2ch; font-size:12px; color:var(--faint); } .fb span { cursor:pointer; margin-right:10px; } .fb span:hover { color:var(--accent); }
+  .ph { color:var(--accent); margin:10px 0 2px; } .ph::before { content:"── "; }
+  #attach { margin:0 20px 4px; font-size:12px; color:var(--dim); } #attach span { border:1px solid var(--line); border-radius:4px; padding:0 6px; margin-right:6px; cursor:pointer; }
+  textarea.big { width:100%; min-height:160px; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:8px; }
+  #kgSvg { width:100%; height:520px; background:#141413; border:1px solid var(--line); border-radius:8px; }
+  #kgSvg text { fill:var(--ink); font-size:11px; pointer-events:none; } #kgSvg line { stroke:#4a4a46; } #kgSvg circle { cursor:pointer; stroke:#000; }
+  .grid2 { display:grid; grid-template-columns:2fr 1fr; gap:14px; }
+  .sk { display:flex; gap:8px; align-items:baseline; } .sk input { margin:0; }
+
+  /* --- side panel (running apps, browser, scheduled tasks) --- */
+  #panelToggle { background:none; border:1px solid var(--line); color:var(--dim); font:inherit; padding:3px 8px; cursor:pointer; border-radius:4px; }
+  #panelToggle.on { color:var(--ink); background:var(--panel); }
+  #mainWrap { flex:1; display:flex; overflow:hidden; }
+  #views { flex:1; display:flex; flex-direction:column; overflow:hidden; min-width:0; }
+  #views .view { flex:1 1 auto; }
+  #side { width:320px; flex:0 0 320px; border-left:1px solid var(--line); background:var(--panel); display:none; flex-direction:column; overflow:hidden; }
+  #side.on { display:flex; }
+  #side .ph { padding:8px 10px; border-bottom:1px solid var(--line); display:flex; align-items:center; gap:8px; }
+  #side .ph .t { font-weight:bold; color:var(--accent); }
+  #side .ph .x { margin-left:auto; cursor:pointer; color:var(--dim); }
+  #side .ph .x:hover { color:var(--err); }
+  #side .body { flex:1; overflow:auto; }
+  #side.mdopen { width:580px; flex-basis:580px; } #side.mdopen .body { display:none; }
+  #sMdView { display:none; flex:1; flex-direction:column; overflow:hidden; } #side.mdopen #sMdView { display:flex; }
+  #sMdView .mdh { display:flex; align-items:center; gap:8px; padding:6px 10px; border-bottom:1px solid var(--line); font-size:12px; }
+  #sMdView .mdh .x { cursor:pointer; color:var(--dim); font-size:15px; } #sMdView .mdh .x:hover { color:var(--accent); }
+  #sMdView .mdh .nm { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--ink); }
+  #sMdBody { flex:1; overflow:auto; padding:8px 16px 24px; font-size:13px; }
+  .mdf { cursor:pointer; } .mdf:hover { background:#2b2b29; } .mdf .st { color:var(--faint); font-size:11px; }
+  .u.queued { opacity:.7; border-style:dashed; } .qtag { font-size:11px; color:var(--faint); margin-top:4px; white-space:normal; }
+  .tblw { margin:10px 0; } .tblw table.mdt { margin:0; } .tbar { display:flex; gap:6px; justify-content:flex-end; margin-bottom:3px; opacity:.55; }
+  .tblw:hover .tbar { opacity:1; } .tbar button { background:none; border:1px solid var(--line); color:var(--dim); border-radius:5px; font:inherit; font-size:11px; padding:1px 8px; cursor:pointer; }
+  .tbar button:hover { color:var(--ink); border-color:var(--dim); }
+  #side .sec { border-bottom:1px solid var(--line); }
+  #side .sec h4 { margin:0; padding:8px 10px 4px; font-size:11px; letter-spacing:.6px; color:var(--faint); text-transform:uppercase; }
+  #side .row2 { padding:4px 10px; display:flex; align-items:center; gap:6px; font-size:12px; }
+  #side .row2 .nm { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #side .row2 .st { color:var(--faint); font-size:10px; }
+  #side input[type=text] { width:100%; background:var(--bg); border:1px solid var(--line); color:var(--ink); padding:3px 6px; border-radius:3px; font:inherit; }
+  #side .empty { padding:6px 10px; color:var(--faint); font-size:11px; }
+  #side .task { padding:6px 10px; border-top:1px solid var(--line); font-size:12px; }
+  #side .task:first-child { border-top:0; }
+  #side .task .ti { color:var(--ink); }
+  #side .task .sub { color:var(--faint); font-size:11px; margin-top:2px; }
+  #side .task .btns { margin-top:4px; display:flex; gap:4px; }
+  #side .task button { background:none; border:1px solid var(--line); color:var(--dim); font:10px inherit; padding:1px 6px; border-radius:3px; cursor:pointer; }
+  #side .task button:hover { color:var(--ink); border-color:var(--dim); }
+  #side .task .running { color:var(--accent); font-weight:bold; }
+  #side .task .done { color:var(--ok); }
+  #side .task .failed { color:var(--err); }
+  #side .task .waiting { color:var(--dim); }
+
+.gwf{width:100%;max-width:980px;height:auto;margin:6px 0 2px}
+.gwf .n rect{fill:var(--panel,#232321);stroke:var(--line,#3a3a37);stroke-width:1.2;rx:8}
+.gwf .n text{fill:var(--fg,#ddd);font:12px system-ui;text-anchor:middle;dominant-baseline:middle}
+.gwf .n.on rect{stroke:var(--accent,#d97757);stroke-width:2.6;fill:color-mix(in srgb,var(--accent,#d97757) 18%,transparent)}
+.gwf .n.on text{font-weight:600}
+.gwf .n.won rect{stroke:#6c9;fill:color-mix(in srgb,#6c9 18%,transparent)}
+.gwf path{fill:none;stroke:var(--line,#555);stroke-width:1.3;marker-end:url(#gar)}
+.gwf .lb{fill:var(--muted,#999);font:10.5px system-ui;text-anchor:middle}
+.grounds{display:flex;flex-wrap:wrap;gap:3px;margin:6px 0}
+.grounds span{width:18px;height:18px;border-radius:4px;font:10px system-ui;display:flex;align-items:center;justify-content:center;color:#111;cursor:default}
+.gchk{margin:3px 0}.gchk code{font-size:11.5px}
+.gedit textarea{width:100%;min-height:44px}
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">✻ Local Research Bridge</span>
+  <nav id="tabs">
+    <button data-v="chatView" class="on">Chat</button><button data-v="libView">Library</button><button data-v="atlasView">Paper Atlas</button><button data-v="agentView">Skills &amp; Harnesses</button><button data-v="kgView">Graph</button><button data-v="goalView">Goals</button><button data-v="taskView">Timers</button><button data-v="ctxView">Context &amp; Memory</button><button data-v="modelView">Models</button><button data-v="setView">Settings</button>
+  </nav>
+  <span class="right" id="hdr"></span>
+  <button id="panelToggle" title="Toggle side panel (project files, apps, browser, tasks)" onclick="togglePanel()">☰</button>
+</header>
+
+<div id="mainWrap">
+<div id="views">
+
+<section id="chatView" class="view on">
+  <div id="log"><div class="wrap" id="logw">
+    <div class="welcome"><b>✻ Welcome to Local Research Bridge</b><br>
+      <span class="k">Local Ollama models with your paper library, Paper Atlas, your folders and MCP tools.<br>
+      /help for commands · Enter to send · Shift+Enter for a new line · claims are cited by paper id or file</span></div>
+  </div></div>
+  <div id="suggest"></div><div id="attach"></div>
+  <div class="inputbox"><span>&gt;</span><textarea id="q" rows="1" placeholder="Ask about your papers or projects, or type / for commands (drop files here to attach)"></textarea><span class="tg k" title="attach files" onclick="$('fileIn').click()" style="cursor:pointer">📎</span><input type="file" id="fileIn" multiple style="display:none"><button id="stopBtn" class="stopb" title="Stop (Esc)" onclick="stopChat()">■ Stop</button></div>
+  <div class="foot"><span>model <select id="fModel" class="fs"></select><span id="fWarm" class="k"></span></span><span>run on <select id="fDev" class="fs"><option value="auto">auto</option><option value="cpu">cpu</option><option value="gpu">gpu</option></select></span><span>context <select id="fCtx" class="fs" title="auto: sized to the conversation, grows as it grows"><option>auto</option><option>4096</option><option>8192</option><option>16384</option><option>32768</option><option>65536</option></select></span><span>project <select id="fProj" class="fs" title="the agent may write only in this project's folder (plus the paper library and its own app folder)"></select></span><span>level <select id="fLevel" class="fs" title="lean: retrieve once, answer once · standard · deep: think, read ≥3 sources, check premises · exhaustive: read ≥6, then self-review"><option>lean</option><option>standard</option><option>deep</option><option>exhaustive</option></select></span><span>mode <select id="fMode" class="fs" title="manual: approve every file edit and command · auto: run without asking (deleting, pushing, resetting and forcing are still asked)"><option value="manual">manual</option><option value="auto">auto</option></select></span><span>think <b id="fThink" class="tg"></b></span><span>tools <b id="fTools" class="tg"></b></span><span>code <b id="fCode" class="tg"></b></span><span>browser <b id="fBrowser" class="tg"></b></span><span>claude <b id="fClaude" class="tg"></b></span><span id="fSkills" class="k"></span><span id="fBusy"></span></div>
+</section>
+
+<section id="libView" class="view"><div class="wrap">
+  <div class="row"><input id="libQ" type="text" style="flex:1" placeholder="Search the paper library (titles, summaries, findings, PDF text if read)"><button class="b" onclick="lib()">Search</button></div>
+  <div id="libOut" class="k">Showing the newest papers.</div>
+</div></section>
+
+<section id="atlasView" class="view"><div class="wrap">
+  <div class="row"><input id="atQ" type="text" style="flex:1" placeholder="Search OpenAlex, arXiv and Semantic Scholar"><input id="atYear" type="number" placeholder="from year" style="width:110px">
+    <select id="atScope"><option value="cs_methods">CS methods</option><option value="cs_applied">CS applied across fields</option></select><button class="b" onclick="atSearch()">Search</button></div>
+  <div class="k">New PDFs are saved to the paper library's OneDrive folder (pdfs\atlas). Only provider-listed open-access PDFs are downloaded.</div>
+  <div id="atOut"></div>
+  <h3>Collections</h3><div id="atCols"></div>
+</div></section>
+
+<section id="agentView" class="view"><div class="wrap">
+  <h3>Harnesses: multi-step agents (each phase runs with its own skill)</h3>
+  <div id="hList"></div>
+  <h3>Skills <span class="k">(tick to keep a skill active in every message; the model can also load any skill itself with use_skill)</span></h3>
+  <div class="row"><input id="skQ" type="text" style="flex:1" placeholder="filter skills"></div>
+  <div id="skList"></div>
+  <div class="k">Add your own: a folder with a SKILL.md (front matter: name, description) in the app's skills folder or ~/.claude/skills, or list more folders in skills_paths.json.</div>
+</div></section>
+
+<section id="kgView" class="view"><div class="wrap" style="max-width:1300px">
+  <div class="row"><input id="kgQ" type="text" style="flex:1" placeholder="Filter: show nodes matching this text and their neighbours (empty = newest 300)"><button class="b" onclick="kgLoad()">Show</button><select id="kgCol"></select><button class="b" onclick="kgImport()">Import Atlas collection</button><span id="kgStats" class="k"></span></div>
+  <div class="grid2"><svg id="kgSvg"></svg>
+    <div>
+      <h3>Selected node</h3><div id="kgSel" class="k">Click a node. Drag to move.</div>
+      <h3>Add node</h3><div class="row"><input id="nLabel" type="text" placeholder="label" style="flex:1"><select id="nType"><option>concept</option><option>method</option><option>paper</option><option>dataset</option><option>metric</option><option>claim</option><option>person</option><option>project</option><option>topic</option></select><button class="b" onclick="kgAddNode()">Add</button></div>
+      <h3>Add edge</h3><div class="row"><input id="eSrc" type="text" placeholder="from (id or label)" style="width:44%"><input id="eRel" type="text" placeholder="relation" style="width:22%"><input id="eDst" type="text" placeholder="to" style="width:28%"></div>
+      <div class="row"><input id="eEv" type="text" placeholder="evidence (paper id, file, quote)" style="flex:1"><button class="b" onclick="kgAddEdge()">Add</button></div>
+      <div class="k">The model adds to this graph with kg_add (with evidence) and reads it with kg_query. Ask it e.g. "add the methods and datasets of these papers to the graph".</div>
+    </div></div>
+</div></section>
+
+<section id="goalView" class="view"><div class="wrap">
+  <h3>New goal <span class="k">(the agents work in rounds until the app's own run of every check passes; only you can change the goal or its checks)</span></h3>
+  <div class="row"><textarea id="gGoal" class="big" style="min-height:70px" placeholder="One goal, e.g. 'AfriGuard Task B: a model whose macro-F1 on the held-out split of train.csv beats 0.67, evaluated by afri_eval.py'"></textarea></div>
+  <div class="row">project <select id="gProj"></select> worker <select id="gModel"></select> critic <select id="gCritic"></select>
+    job overseer (CPU) <select id="gOver"></select> time limit <input id="gHours" type="number" value="0" min="0" step="0.5" style="width:70px"> h <span class="k">(0 = until it wins)</span>
+    round <input id="gRound" type="number" value="20" style="width:60px"> min <button class="b" onclick="gCreate()">Start</button><span id="gMsg" class="k"></span></div>
+  <h3>Goals</h3><div id="gList"></div>
+  <div id="gDetail"></div>
+</div></section>
+<section id="taskView" class="view"><div class="wrap">
+  <h3>New timer or background task</h3>
+  <div class="row"><input id="tTitle" type="text" placeholder="title" style="flex:1"><input id="tWhen" type="text" placeholder="when: in 30m · in 2h · 23:30 · 2026-12-18T02:00" style="width:300px"></div>
+  <div class="row"><textarea id="tPrompt" class="big" style="min-height:70px" placeholder="What to do (a prompt; or the task for a harness)"></textarea></div>
+  <div class="row">harness <select id="tHarness"><option value="">none (plain prompt)</option></select> model <select id="tModel"></select> repeat every <input id="tRepeat" type="number" value="0" style="width:80px"> min</div>
+  <div class="row">needs GPU memory <input id="tGpu" type="number" value="0" style="width:90px"> MB (0 = CPU is fine) · wait up to <input id="tWait" type="number" value="120" style="width:70px"> min, then <select id="tNoGpu"><option value="cpu">run on CPU</option><option value="skip">skip</option></select>
+    <label><input type="checkbox" id="tUnload" checked> unload other models first</label> <label><input type="checkbox" id="tStop"> shut the app down afterwards if a timer started it</label></div>
+  <div class="row"><button class="b" onclick="tAdd()">Schedule</button><span id="tMsg" class="k"></span></div>
+  <div class="k">While the app is open, due tasks run in the background. If it is closed, a Windows scheduled task ("LocalResearchBridge wake") starts it at the next due time, without a window. Results are saved in data/task_results. A training job on the GPU keeps priority: tasks wait for free memory.</div>
+  <h3>Scheduled</h3><div id="tList"></div>
+</div></section>
+
+<section id="ctxView" class="view"><div class="wrap">
+  <h3>This conversation's context <span class="k">(what the model sees; delete or edit turns)</span></h3>
+  <div id="cHist" class="k"></div>
+  <h3>Pinned notes <span class="k">(added to every conversation: your project, goals, constraints)</span></h3>
+  <textarea id="cNotes" class="big"></textarea><div class="row"><button class="b" onclick="post('/api/notes',{text:$('cNotes').value}).then(()=>$('cMsg').textContent='saved')">Save notes</button><span id="cMsg" class="k"></span></div>
+  <h3>What it has learned about you <span class="k">(from "remember", 👍/👎 feedback with comments, and what you add here)</span></h3>
+  <div class="row"><input id="mNew" type="text" style="flex:1" placeholder="Teach it something, e.g. 'Always report results as a table with the baseline'"><select id="mType"><option>preference</option><option>correction</option><option>fact</option></select><button class="b" onclick="memAdd()">Add</button></div>
+  <div id="mList"></div>
+</div></section>
+
+<section id="modelView" class="view"><div class="wrap">
+  <div id="mOut"></div>
+  <h3>Get a model</h3>
+  <div class="row"><input id="pullName" type="text" placeholder="e.g. qwen3:8b" style="width:260px"><button class="b" onclick="pull()">Download into Ollama</button><span id="pullMsg" class="k"></span></div>
+  <div class="row"><button class="b" onclick="post('/api/unload').then(status)">Unload all models (free the GPU)</button></div>
+</div></section>
+
+<section id="setView" class="view"><div class="wrap">
+  <h3>Search index</h3><div id="sIndex" class="k"></div>
+  <div class="row"><button class="b" onclick="post('/api/reindex',{pdfs:true}).then(status)">Read the library's PDFs into the index (slow, once)</button></div>
+  <h3>Projects <span class="k">(the agent writes only inside the chosen project's folder)</span></h3><div id="sProj"></div>
+  <div class="row"><b style="width:200px">Paper library</b><input id="libPath" type="text" style="flex:1" title="always readable and writable by the agent, whatever the project"><button class="b" onclick="libPick()">Browse…</button><button class="b" onclick="libSave()">Save</button><button class="b" onclick="libSave(true)">Default</button></div>
+  <div class="row k" id="libInfo"></div>
+  <div class="row"><input id="pName" type="text" placeholder="project name" style="width:200px"><input id="pFolder" type="text" placeholder="folder" style="flex:1"><button class="b" onclick="pickProj()">Browse…</button><button class="b" onclick="addProj()">Add project</button></div>
+  <h3>Folders the model may search and read (and, with code on, edit and run commands in)</h3><div id="sFolders"></div>
+  <div class="row"><button class="b" onclick="pickFolder()">Browse…</button><input id="newFolder" type="text" style="flex:1" placeholder="or paste C:\path\to\project"><button class="b" onclick="addFolder()">Add folder</button></div>
+  <div class="k">OneDrive is limited to the paper library's PDFs.</div>
+  <h3>MCP servers</h3><div id="sMcp" class="k"></div>
+  <div class="row"><button class="b" onclick="post('/api/mcp/reload').then(()=>setTimeout(status,4000))">Reconnect</button><span class="k">Add servers in mcp_servers.json in the app folder.</span></div>
+  <h3>Claude Code hand-off</h3><div id="sClaude" class="k"></div>
+  <h3>Local browser</h3>
+  <div class="k">A separate Edge profile kept on this computer (data/browser_profile). Open it, sign in to the sites you want the model to use (your passwords stay in that profile and Edge's own password manager; the model never types into password fields), then switch "browser" on in the footer.</div>
+  <div class="row"><button class="b" onclick="post('/api/browser/open',{url:$('brUrl').value}).then(r=>$('brMsg').textContent=r.text)">Open browser</button><input id="brUrl" type="text" placeholder="https://… (start page)" style="flex:1"><button class="b" onclick="post('/api/browser/close')">Close</button></div><div id="brMsg" class="k"></div>
+  <div class="row"><label><input type="checkbox" id="brAll"> allow every site</label><input id="brSites" type="text" style="flex:1" placeholder="or only these sites: scholar.google.com, github.com, …"><button class="b" onclick="brSave()">Save</button></div>
+</div></section>
+</div><!-- /#views -->
+
+<aside id="side">
+  <div class="ph"><span class="t">Side panel</span><span class="x" onclick="togglePanel()" title="close">×</span></div>
+  <div class="body">
+    <div class="sec">
+      <h4>Project files <span id="sMdProj" style="text-transform:none;letter-spacing:0"></span></h4>
+      <div style="padding:4px 8px 0;display:flex;gap:4px"><input id="sMdQ" type="text" placeholder="filter Markdown files" oninput="mdRender()" style="flex:1"><button class="b" style="padding:2px 8px;font-size:11px" onclick="mdLoad(true)" title="refresh">↻</button></div>
+      <div id="sMdList" style="max-height:300px;overflow:auto;padding-bottom:4px"></div>
+    </div>
+    <div class="sec">
+      <h4>Browser</h4>
+      <div class="row2"><span class="nm" id="sBrStatus">…</span>
+        <button class="b" style="padding:2px 8px;font-size:11px" onclick="post('/api/browser/open',{url:'https://www.google.com'}).then(sPanel)">Open</button>
+        <button class="b" style="padding:2px 8px;font-size:11px" onclick="post('/api/browser/close').then(sPanel)">Close</button>
+      </div>
+    </div>
+    <div class="sec">
+      <h4>Running apps</h4>
+      <div style="padding:4px 8px 0"><input id="sProcQ" type="text" placeholder="filter (e.g. code, python, edge)" oninput="sProcRender()"></div>
+      <div id="sProcList"></div>
+    </div>
+    <div class="sec">
+      <h4>Scheduled tasks</h4>
+      <div id="sTaskList"></div>
+    </div>
+    <div class="sec" style="border-bottom:0">
+      <h4>Models loaded</h4>
+      <div id="sModels"></div>
+    </div>
+  </div>
+  <div id="sMdView"><div class="mdh"><span class="x" onclick="mdClose()" title="back to the panel">←</span><span id="sMdName" class="nm"></span><button class="b" style="padding:2px 8px;font-size:11px" onclick="mdAttach()" title="attach this file to your next message">Attach</button><button class="b" style="padding:2px 8px;font-size:11px" onclick="mdCopy(this)">Copy</button></div><div id="sMdBody" class="md"></div></div>
+</aside>
+</div><!-- /#mainWrap -->
+
+<script>
+const $ = id => document.getElementById(id), logw = $('logw'), log = $('log');
+const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const S = Object.assign({model:'qwen3.8:27b', device:'auto', ctx:'auto', think:false, tools:true, claude:false, level:'standard', approval:'manual', code:false, browser:false, skills:[]}, JSON.parse(localStorage.lrb || '{}'));
+if (!localStorage.lrbV2) { S.model = 'qwen3.8:27b'; localStorage.lrbV2 = 1; localStorage.lrb = JSON.stringify(S); }  // switch to Qwen 27B once
+let history = [], busy = false, models = [];
+const save = () => { localStorage.lrb = JSON.stringify(S); foot(); };
+function foot() { const fm = $('fModel'); if (models.length) fm.innerHTML = models.map(m => `<option ${m===S.model?'selected':''}>${esc(m)}</option>`).join(''); else fm.innerHTML = `<option>${esc(S.model)}</option>`; $('fDev').value=S.device; $('fCtx').value=S.ctx; $('fThink').textContent=S.think?'on':'off'; $('fTools').textContent=S.tools?'on':'off'; $('fClaude').textContent=S.claude?'on':'off'; $('fLevel').value=S.level; $('fMode').value=S.approval; $('fCode').textContent=S.code?'on':'off'; $('fBrowser').textContent=S.browser?'on':'off'; $('fSkills').textContent=S.skills.length?'skills: '+S.skills.join(', '):''; }
+async function post(url, body={}) { const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)}); return r.json(); }
+document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { document.querySelectorAll('#tabs button,.view').forEach(x => x.classList.remove('on')); b.classList.add('on'); $(b.dataset.v).classList.add('on'); if (b.dataset.v==='libView' && !$('libOut').dataset.done) lib(); if (b.dataset.v==='atlasView') cols(); ({agentView:agents, kgView:kgLoad, taskView:tLoad, ctxView:ctxLoad, goalView:gLoad})[b.dataset.v]?.(); });
+function say(html, cls='a') { const d = document.createElement('div'); d.className = cls; d.innerHTML = html; logw.appendChild(d); log.scrollTop = log.scrollHeight; return d; }
+
+async function status() {
+  const s = await (await fetch('/api/status')).json();
+  models = s.models.map(m => m.name); if (models.length && !models.includes(S.model)) { S.model = models[0]; localStorage.lrb = JSON.stringify(S); } foot();
+  $('hdr').textContent = s.ollama_error ? 'Ollama not reachable' : `${s.models.length} models · GPU free ${(s.free_gpu_mb/1024).toFixed(1)} GB` + (s.loaded.length ? ' · loaded: ' + s.loaded.map(m => m.name + (m.gpu?' (GPU)':' (CPU)')).join(', ') : '');
+  $('mOut').innerHTML = (s.ollama_error ? `<div class="err">${esc(s.ollama_error)}</div>` : '') + s.models.map(m => `<div class="card"><span class="ti">${esc(m.name)}</span> <span class="k">${m.gb} GB</span> ${s.loaded.find(x=>x.name===m.name) ? '<span class="tag">loaded</span>' : ''} <button class="b" style="float:right" onclick="S.model='${m.name}';save();say('model set to ${m.name}','meta')">Use</button></div>`).join('');
+  $('sIndex').textContent = s.index;
+  $('sFolders').innerHTML = s.folders.map(f => `<div class="row"><span style="flex:1">${esc(f)}</span><button class="b" onclick='post("/api/folder",{remove:${JSON.stringify(f)}}).then(status)'>remove</button></div>`).join('') || '<div class="k">None yet.</div>';
+  const m = s.mcp; $('sMcp').innerHTML = (m.connected.length ? 'Connected: ' + esc(m.connected.join(', ')) + ` · ${m.tools.length} tools` : 'None connected.') + Object.entries(m.errors).map(([k,v]) => `<div class="err">${esc(k)}: ${esc(v)}</div>`).join('');
+  $('sClaude').textContent = s.claude ? 'Claude Code is installed. Each hand-off uses your Claude plan; sign in once by running "claude" in a terminal. Turn on with /claude on.' : 'Claude Code command line not found.';
+}
+
+const CMDS = {
+  '/help': 'show commands', '/model': 'NAME  switch model (Tab completes)', '/models': 'list installed models', '/cpu': 'run on the CPU', '/gpu': 'run on the GPU', '/auto': 'GPU only if there is room',
+  '/think': 'on|off  reasoning before answers', '/tools': 'on|off  let the model search and read', '/claude': 'on|off  allow hand-off to Claude Code', '/ctx': 'N  context length',
+  '/library': 'QUERY  search the paper library', '/atlas': 'QUERY  search papers online with Paper Atlas', '/collections': 'Paper Atlas collections',
+  '/add': 'PATH  add a folder to search', '/run': 'HARNESS TASK  run a multi-step harness', '/skill': 'NAME  toggle an active skill', '/level': 'lean|standard|deep|exhaustive', '/mode': 'auto|manual', '/remember': 'TEXT  teach it something', '/timer': 'WHEN PROMPT  e.g. /timer in 2h summarise new papers', '/unload': 'free the GPU', '/clear': 'new conversation'
+};
+function cmd(line) {
+  const [c, ...rest] = line.split(' '), arg = rest.join(' ').trim();
+  const on = v => v === '' ? true : /^(on|true|1|yes)$/i.test(v);
+  switch (c) {
+    case '/help': say(Object.entries(CMDS).map(([k,v]) => `${k.padEnd(13)} ${v}`).join('\n'), 'a'); break;
+    case '/model': if (arg) { S.model = models.find(m => m.startsWith(arg)) || arg; save(); say(`model set to ${esc(S.model)}`, 'meta'); } else say(models.map(m => (m===S.model?'* ':'  ')+m).join('\n')); break;
+    case '/models': say(models.map(m => (m===S.model?'* ':'  ')+m).join('\n')); break;
+    case '/cpu': case '/gpu': case '/auto': S.device = c.slice(1); save(); say(`running on ${S.device}`, 'meta'); break;
+    case '/think': S.think = on(arg); save(); break;
+    case '/tools': S.tools = on(arg); save(); break;
+    case '/claude': S.claude = on(arg); save(); say(S.claude ? 'Claude hand-off on: each hand-off uses your Claude plan.' : 'Claude hand-off off.', 'meta'); break;
+    case '/ctx': S.ctx = arg === 'auto' || !arg ? 'auto' : String(parseInt(arg)); save(); break;
+    case '/clear': history = []; logw.querySelectorAll(':scope > :not(.welcome)').forEach(x => x.remove()); break;
+    case '/run': { const [h, ...t] = arg.split(' '); runHNow(h, t.join(' ')); break; }
+    case '/skill': skTog(arg, !S.skills.includes(arg)); say('active skills: ' + (S.skills.join(', ')||'none'), 'meta'); break;
+    case '/level': S.level = arg || 'standard'; save(); break;
+    case '/mode': S.approval = arg === 'auto' ? 'auto' : 'manual'; save(); say('mode ' + S.approval, 'meta'); break;
+    case '/remember': post('/api/memory', {text:arg}).then(() => say('remembered', 'meta')); break;
+    case '/timer': { const m = arg.match(/^(in \S+|\d\d:\d\d|\S+T\S+)\s+(.*)$/); if (!m) { say('usage: /timer in 2h PROMPT', 'meta'); break; }
+      post('/api/tasks/add', {title:m[2].slice(0,40), when:m[1], prompt:m[2], model:S.model, options:{level:S.level}}).then(r => say(r.error || 'scheduled for ' + r.due, 'meta')); break; }
+    case '/unload': post('/api/unload').then(() => { say('models unloaded', 'meta'); status(); }); break;
+    case '/add': post('/api/folder', {add:arg}).then(r => { say(r.error ? `<span class="err">${esc(r.error)}</span>` : `added ${esc(arg)}; indexing`, 'meta'); status(); }); break;
+    case '/library': fetch('/api/papers?q=' + encodeURIComponent(arg)).then(r => r.json()).then(ps => say(ps.slice(0,12).map(p => `[${p.id}] ${p.title} (${p.year||''})${p.pdf?' · pdf':''}`).join('\n') || 'no matches')); break;
+    case '/atlas': say(`searching OpenAlex, arXiv and Semantic Scholar for "${esc(arg)}" …`, 'meta'); post('/api/atlas/search', {query:arg, limit:15}).then(r => say(r.error ? `<span class="err">${esc(r.error)}</span>` : `collection ${r.collection_id} · ${r.count} papers\n` + r.papers.map(p => `[${p.id}] ${p.title} (${p.year||''}) ${p.open_access_url?'· open PDF':''}`).join('\n'))); break;
+    case '/collections': fetch('/api/atlas/collections').then(r => r.json()).then(cs => say(cs.map(c => `${c.id}  ${c.query||c.name||''} (${c.count ?? c.paper_count ?? ''})`).join('\n') || 'none yet')); break;
+    default: say(`unknown command ${esc(c)}; /help lists them`, 'meta err');
+  }
+}
+const q = $('q');
+q.addEventListener('input', () => { q.style.height='auto'; q.style.height = q.scrollHeight+'px'; const v = q.value;
+  $('suggest').innerHTML = v.startsWith('/') && !v.includes(' ') ? Object.entries(CMDS).filter(([k]) => k.startsWith(v)).map(([k,d],i) => `<div class="${i?'':'hl'}">${k}  <span class="k">${esc(d)}</span></div>`).join('') : (v.startsWith('/model ') ? models.filter(m => m.startsWith(v.slice(7))).map((m,i)=>`<div class="${i?'':'hl'}">${m}</div>`).join('') : ''); });
+q.addEventListener('keydown', e => {
+  if (e.key === 'Tab') { const v = q.value; e.preventDefault();
+    if (v.startsWith('/model ')) { const m = models.find(m => m.startsWith(v.slice(7))); if (m) q.value = '/model ' + m; }
+    else if (v.startsWith('/')) { const k = Object.keys(CMDS).find(k => k.startsWith(v)); if (k) q.value = k + ' '; }
+    q.dispatchEvent(new Event('input')); }
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); const v = q.value.trim(); if (!v || (busy && v.startsWith('/'))) return;
+    if (busy) { q.value=''; q.dispatchEvent(new Event('input')); queueMsg(v); return; }
+    q.value=''; q.dispatchEvent(new Event('input'));
+    if (v.startsWith('/')) { say(esc(v), 'u'); cmd(v); } else send(v); q.focus(); }
+});
+
+let atts = [];
+function showAtt() { $('attach').innerHTML = atts.map((a,i) => `<span onclick="atts.splice(${i},1);showAtt()" title="click to remove">📄 ${esc(a.name)} ×</span>`).join(''); }
+async function addFiles(files) { for (const f of files) { let text;
+  if (/\.pdf$/i.test(f.name)) { const b64 = btoa(String.fromCharCode(...new Uint8Array(await f.arrayBuffer()).slice(0, 30e6)).replace(/[^]/g, c=>c)); text = (await post('/api/extract', {b64})).text; }
+  else text = await f.text();
+  atts.push({name:f.name, text:text.slice(0, 60000)}); } showAtt(); }
+$('fileIn').onchange = e => addFiles(e.target.files);
+q.addEventListener('dragover', e => e.preventDefault()); q.addEventListener('drop', e => { e.preventDefault(); addFiles(e.dataTransfer.files); });
+const escA = s => esc(s).replace(/"/g, '&quot;');
+const fmtS = ms => { const s = Math.round(ms / 1000); return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's'; };
+function md(src) {  // small, safe markdown: everything is escaped first
+  const codes = [];
+  const inline = t => esc(t).replace(/`([^`\n]+)`/g, (m, c) => { codes.push(c); return '\u0000' + (codes.length - 1) + '\u0000'; })
+    .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>').replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, '$1<i>$2</i>')
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s"<>]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    .replace(/\u0000(\d+)\u0000/g, (m, i) => `<code>${codes[+i]}</code>`);
+  const L = String(src || '').replace(/\r/g, '').split('\n'), out = []; let i = 0;
+  const isList = x => /^(\s*)([-*+]|\d+[.)])\s+/.test(x);
+  while (i < L.length) {
+    const l = L[i];
+    const f = l.match(/^\s*```\s*([\w+-]*)/);
+    if (f) { const b = []; i++; while (i < L.length && !/^\s*```/.test(L[i])) b.push(L[i++]); i++;
+      out.push(`<div class="codeblk"><div class="cbh"><span>${esc(f[1] || 'code')}</span><button class="cpy">Copy</button></div><pre><code>${esc(b.join('\n'))}</code></pre></div>`); continue; }
+    if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < L.length && /^\s*\|?\s*:?-{2,}/.test(L[i + 1])) {
+      const rows = []; while (i < L.length && /^\s*\|/.test(L[i])) rows.push(L[i++]);
+      const cells = r => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+      out.push(`<div class="tblw"><div class="tbar"><button class="tcopy" title="copy as a table: pastes into Excel, Word or Sheets">Copy table</button><button class="tcopy" data-f="md" title="copy as Markdown">Markdown</button></div><table class="mdt"><thead><tr>${cells(rows[0]).map(c => `<th>${inline(c)}</th>`).join('')}</tr></thead><tbody>${rows.slice(2).map(r => `<tr>${cells(r).map(c => `<td>${inline(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`); continue; }
+    const h = l.match(/^(#{1,6})\s+(.*)/); if (h) { out.push(`<div class="mh h${h[1].length}">${inline(h[2])}</div>`); i++; continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) { out.push('<hr>'); i++; continue; }
+    if (/^\s*>/.test(l)) { const b = []; while (i < L.length && /^\s*>/.test(L[i])) b.push(L[i++].replace(/^\s*>\s?/, '')); out.push(`<blockquote>${md(b.join('\n'))}</blockquote>`); continue; }
+    if (isList(l)) { const ord = /^\s*\d/.test(l), items = [];
+      while (i < L.length) { const m = L[i].match(/^(\s*)([-*+]|\d+[.)])\s+(.*)/);
+        if (m) { items.push([m[1].length, m[3]]); i++; } else if (items.length && /^\s{2,}\S/.test(L[i])) { items[items.length - 1][1] += ' ' + L[i].trim(); i++; } else break; }
+      out.push(`<${ord ? 'ol' : 'ul'}>${items.map(([d, t]) => `<li style="margin-left:${Math.min(d, 8)}ch">${inline(t)}</li>`).join('')}</${ord ? 'ol' : 'ul'}>`); continue; }
+    if (!l.trim()) { i++; continue; }
+    const para = [l]; i++;
+    while (i < L.length && L[i].trim() && !/^\s*(```|#{1,6}\s|>|\|)/.test(L[i]) && !isList(L[i])) para.push(L[i++]);
+    out.push(`<p>${para.map(inline).join('<br>')}</p>`);
+  }
+  return out.join('');
+}
+const ICON = n => /search|discover|find|grep|atlas|lookup|query/.test(n) ? '⌕' : /read|reader|pdf|show|outline|open/.test(n) ? '▤'
+  : /edit|write|patch|apply|add|save|create|kg_/.test(n) ? '✎' : /run|shell|exec|python|bash|cmd/.test(n) ? '›' : /web|browser|fetch|url|http/.test(n) ? '◍'
+  : /map|graph/.test(n) ? '⋈' : /skill|memory|remember/.test(n) ? '✦' : '⚙';
+const MAINARG = a => { for (const k of ['query', 'path', 'file', 'id', 'paper', 'url', 'mode', 'focus', 'name', 'title', 'q', 'pattern', 'command', 'task', 'label'])
+  if (a && typeof a[k] === 'string' && a[k]) return a[k] + (k === 'mode' && a.target ? ' ' + a.target : ''); const v = Object.values(a || {}).find(x => typeof x === 'string'); return v || ''; };
+const TURN_EVENTS = new Set(['info', 'stats', 'thinking', 'token', 'tool_call', 'tool_result', 'error', 'phase', 'reset_answer']);
+class Turn {
+  constructor() { this.t0 = Date.now(); this.answer = null; this.raw = ''; this.all = ''; this.think = null; this.steps = null; this.pending = []; this.stats = []; this.nsteps = 0; this.label = 'Working';
+    this.tick = setInterval(() => { $('fBusy').innerHTML = `<span class="work">✻ ${esc(this.label)}… ${fmtS(Date.now() - this.t0)}</span>`; }, 500); }
+  ev(ev) { const f = this['on_' + ev.type]; if (f) f.call(this, ev); log.scrollTop = log.scrollHeight; }
+  on_info(ev) { say(esc(ev.text), 'meta'); }
+  on_stats(ev) { this.stats.push(ev.text); }
+  on_thinking(ev) {
+    if (!this.think) { this.closeAnswer(); const g = this.group(); const d = document.createElement('details'); d.className = 'th live'; d.open = true;
+      d.innerHTML = '<summary><span class="lbl">Thinking</span></summary><div class="tb"></div>'; g.list.appendChild(d); d.g = g; d.t0 = Date.now(); d.body = d.lastChild; this.think = d; this.label = 'Thinking'; }
+    this.think.body.textContent += ev.text; this.think.body.scrollTop = this.think.body.scrollHeight; }
+  closeThink() { const d = this.think; if (!d) return; this.think = null; d.classList.remove('live'); d.open = false;
+    const ms = Date.now() - d.t0, w = d.body.textContent.trim().split(/\s+/).length; d.querySelector('.lbl').textContent = `Thought for ${fmtS(ms)}`; d.title = w + ' words';
+    d.g.thinkMs += ms; if (this.steps === d.g) this.updGroup(); else { this.steps = d.g; this.updGroup(); this.steps = null; } }
+  on_token(ev) { this.closeThink(); this.closeSteps(); if (!this.answer) { this.answer = say('', 'a md'); this.raw = ''; } this.raw += ev.text; this.label = 'Writing'; this.paint(); }
+  paint() { if (this._p) return; this._p = setTimeout(() => { this._p = null; if (this.answer) { this.answer.innerHTML = md(this.raw); log.scrollTop = log.scrollHeight; } }, 70); }
+  closeAnswer() { if (!this.answer) return; clearTimeout(this._p); this._p = null; this.answer.innerHTML = md(this.raw); this.all += (this.all ? '\n\n' : '') + this.raw; this.answer = null; }
+  group() { if (!this.steps) { const d = document.createElement('details'); d.className = 'steps'; d.open = true; d.innerHTML = '<summary></summary><div class="sl"></div>';
+      logw.appendChild(d); this.steps = {el: d, list: d.lastChild, n: 0, names: [], thinkMs: 0}; this.updGroup(); } return this.steps; }
+  updGroup() { const g = this.steps, parts = [];
+    if (g.thinkMs) parts.push('Thought for ' + fmtS(g.thinkMs)); else if (!g.n) parts.push('Thinking…');
+    if (g.n) parts.push(`${g.n} step${g.n > 1 ? 's' : ''} · ${g.names.slice(0, 4).join(', ')}${g.names.length > 4 ? ', …' : ''}`);
+    g.el.firstChild.textContent = parts.join(' · '); }
+  addRow(name, arg, args) { const g = this.group(); const r = document.createElement('details'); r.className = 'step run';
+    r.innerHTML = `<summary><span class="ic">${ICON(name || '')}</span><span class="nm">${esc(name || 'result')}</span><span class="ar">${esc(String(arg).slice(0, 120))}</span><span class="st"></span></summary>`
+      + (args ? `<div class="args">${esc(JSON.stringify(args, null, 1).slice(0, 3000))}</div>` : '');
+    r.t0 = Date.now(); g.list.appendChild(r); g.n++; this.nsteps++; if (!g.names.includes(name)) g.names.push(name); this.updGroup(); return r; }
+  on_tool_call(ev) { this.closeThink(); this.closeAnswer(); const r = this.addRow(ev.name, MAINARG(ev.args), ev.args); this.pending.push({name: ev.name, r}); this.label = 'Running ' + ev.name; }
+  on_tool_result(ev) { this.closeThink(); this.closeAnswer(); const i = this.pending.findIndex(p => p.name === ev.name);
+    const r = i >= 0 ? this.pending.splice(i, 1)[0].r : this.addRow(ev.name, '', null);
+    const t = String(ev.text || ''), bad = /^\s*(error|refused|blocked|not allowed|failed|traceback|denied)/i.test(t), n = t.split('\n').length;
+    r.classList.remove('run'); r.classList.add(bad ? 'bad' : 'ok');
+    r.querySelector('.st').innerHTML = `<span class="mk">${bad ? '✗' : '✓'}</span> ${n} line${n > 1 ? 's' : ''} · ${fmtS(Date.now() - r.t0)}`;
+    const pre = document.createElement('pre'); pre.className = 'out'; pre.textContent = t; r.appendChild(pre); this.label = 'Working'; }
+  closeSteps() { if (!this.steps) return; this.steps.el.open = false; this.steps = null; }
+  on_error(ev) { this.closeThink(); this.closeAnswer(); say(`<b>Error</b>${esc(ev.text)}`, 'errbox'); }
+  on_phase(ev) { this.closeThink(); this.closeAnswer(); this.closeSteps(); say(esc(ev.text), 'ph'); }
+  on_reset_answer() { if (this.answer) this.answer.style.opacity = .45; this.closeAnswer(); }
+  end(stopped) { clearInterval(this.tick); this.closeThink(); this.closeAnswer();
+    for (const p of this.pending) { p.r.classList.remove('run'); p.r.querySelector('.st').textContent = stopped ? 'stopped' : 'no result'; }
+    if (this.steps) this.steps.el.open = false;
+    let tok = 0, sec = 0; for (const s of this.stats) { const m = s.match(/wrote (\d+) tokens at ([\d.]+)/); if (m && +m[2] > 0) { tok += +m[1]; sec += +m[1] / +m[2]; } }
+    const d = say(`<span>${fmtS(Date.now() - this.t0)}</span>${tok ? `<span>${tok.toLocaleString()} tokens · ${(tok / Math.max(sec, 1e-9)).toFixed(0)} tok/s</span>` : ''}${this.nsteps ? `<span>${this.nsteps} step${this.nsteps > 1 ? 's' : ''}</span>` : ''}${this.all ? '<button class="acopy">Copy</button>' : ''}`, 'turnfoot');
+    d.title = this.stats.join('\n'); const b = d.querySelector('.acopy'); if (b) b._raw = this.all;
+    const fb = d.previousElementSibling; if (fb && fb.classList.contains('fb')) logw.insertBefore(d, fb); }
+}
+logw.addEventListener('click', e => { const b = e.target.closest('.cpy, .acopy'); if (!b) return;
+  const t = b.classList.contains('cpy') ? b.closest('.codeblk').querySelector('code').textContent : (b._raw || '');
+  navigator.clipboard.writeText(t).then(() => { const o = b.textContent; b.textContent = 'Copied'; setTimeout(() => { b.textContent = o; }, 1200); }); });
+
+async function send(text, harness) {
+  if (atts.length) { text += '\n\n' + atts.map(a => `<attached file: ${a.name}>\n${a.text}\n</attached file>`).join('\n'); atts = []; showAtt(); }
+  busy = true; $('fBusy').innerHTML = '<span style="color:var(--accent)">✻ working… (Esc to stop)</span>';
+  const cid = 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); CUR_CHAT = harness ? null : cid;
+  q.placeholder = 'Working… type more instructions and press Enter: the agent reads them at its next step';
+  say(/^\|.*\|\s*$/m.test(text) ? md(text) : esc(text), 'u'); history.push({role:'user', content:text});
+  const ctl = new AbortController(); const esc_ = e => { if (e.key==='Escape') ctl.abort(); }; document.addEventListener('keydown', esc_);
+  window.stopChat = () => ctl.abort(); document.body.classList.add('busy');
+  const T = new Turn(); let stopped = false, lost = false;
+  try {
+    const res = harness ? await fetch('/api/harness', {method:'POST', signal:ctl.signal, headers:{'Content-Type':'application/json'}, body:JSON.stringify({harness, task:text, model:S.model, options:S})})
+                        : await fetch('/api/chat', {method:'POST', signal:ctl.signal, headers:{'Content-Type':'application/json'}, body:JSON.stringify({model:S.model, messages:history, options:S, chat_id:cid})});
+    const reader = res.body.getReader(), dec = new TextDecoder(); let buf = '';
+    while (true) { const {value, done} = await reader.read(); if (done) break; buf += dec.decode(value, {stream:true}); let i;
+      while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0,i); buf = buf.slice(i+1); if (!line.trim()) continue; const ev = JSON.parse(line);
+        if (TURN_EVENTS.has(ev.type)) T.ev(ev);
+        else if (ev.type==='approve') approveCard(ev);
+        else if (ev.type==='inject') queueRead(ev.id);
+        else if (ev.type==='done') { if (harness) history.pop(); history = history.concat(ev.messages); feedback(text); }
+        log.scrollTop = log.scrollHeight; } }
+  } catch (e) {
+    lost = e.name !== 'AbortError';
+    if (e.name === 'AbortError') { stopped = true; say('stopped', 'meta'); }
+    else { say('Lost the connection to the app (it was restarted or closed). Your message is back in the input box: press Enter to send it again.', 'meta err'); if (!harness && !q.value) q.value = text; }
+    history.pop(); }
+  T.end(stopped); document.removeEventListener('keydown', esc_); busy = false; $('fBusy').textContent = ''; document.body.classList.remove('busy'); window.stopChat = () => {}; status();
+  CUR_CHAT = null; q.placeholder = Q_PLACEHOLDER;
+  if (QUEUE.length) {  // typed while the agent worked but not read in time: send them now (or give them back after a stop)
+    const items = QUEUE; QUEUE = []; items.forEach(it => it.el.remove());
+    const txt = items.map(it => it.text).join('\n\n');
+    if (stopped || lost) { q.value = (q.value ? q.value + '\n\n' : '') + txt; q.dispatchEvent(new Event('input')); say('Your queued message is back in the input box.', 'meta'); }
+    else setTimeout(() => send(txt), 50);
+  }
+}
+
+// ---- instructions typed while the agent works: queued, read at its next step ----
+let QUEUE = [], CUR_CHAT = null; const Q_PLACEHOLDER = q.placeholder;
+function queueMsg(text) {
+  const id = 'q' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const el = say(`${esc(text)}<div class="qtag">queued · the agent reads it at its next step</div>`, 'u queued');
+  const it = {id, text, el}; QUEUE.push(it);
+  if (CUR_CHAT) post('/api/chat/inject', {chat_id: CUR_CHAT, id, text}).then(r => { if (!r.ok && it.el.isConnected) it.el.querySelector('.qtag').textContent = 'queued · sent when this answer ends'; }).catch(() => {});
+  else el.querySelector('.qtag').textContent = 'queued · sent when this answer ends';
+}
+function queueRead(id) {
+  const it = QUEUE.find(x => x.id === id); if (!it) return;
+  QUEUE = QUEUE.filter(x => x !== it); it.el.classList.remove('queued'); it.el.querySelector('.qtag').textContent = 'read by the agent ✓';
+}
+
+// ---- tables: copy out (Excel/Word/Sheets or Markdown), paste in (as a Markdown table the model can read) ----
+function mdTable(rows) {
+  rows = rows.filter(r => r.some(c => c)); if (!rows.length) return '';
+  const n = Math.max(...rows.map(r => r.length)), cell = c => String(c ?? '').replace(/\|/g, '\\|');
+  const line = r => '| ' + Array.from({length: n}, (_, i) => cell(r[i])).join(' | ') + ' |';
+  return [line(rows[0]), '| ' + Array(n).fill('---').join(' | ') + ' |', ...rows.slice(1).map(line)].join('\n');
+}
+const tableRows = t => [...t.rows].map(r => [...r.cells].map(c => c.innerText.replace(/\s+/g, ' ').trim()));
+document.addEventListener('click', e => {
+  const b = e.target.closest('.tcopy'); if (!b) return;
+  const t = b.closest('.tblw').querySelector('table'), rows = tableRows(t);
+  const done = () => { const o = b.textContent; b.textContent = 'Copied'; setTimeout(() => { b.textContent = o; }, 1200); };
+  if (b.dataset.f === 'md') { navigator.clipboard.writeText(mdTable(rows)).then(done); return; }
+  const tsv = rows.map(r => r.map(c => c.replace(/\t/g, ' ')).join('\t')).join('\n');
+  const html = '<table border="1" style="border-collapse:collapse">' + rows.map((r, i) => '<tr>' + r.map(c => `<${i ? 'td' : 'th'}>${esc(c)}</${i ? 'td' : 'th'}>`).join('') + '</tr>').join('') + '</table>';
+  (window.ClipboardItem ? navigator.clipboard.write([new ClipboardItem({'text/plain': new Blob([tsv], {type: 'text/plain'}), 'text/html': new Blob([html], {type: 'text/html'})})])
+                        : navigator.clipboard.writeText(tsv)).then(done);
+});
+q.addEventListener('paste', e => {
+  const cd = e.clipboardData; if (!cd) return;
+  const files = [...cd.files].filter(f => !f.type.startsWith('image/'));
+  if (files.length) { e.preventDefault(); addFiles(files); return; }
+  const html = cd.getData('text/html'), txt = cd.getData('text/plain'); let out = '';
+  if (html && /<table/i.test(html)) out = [...new DOMParser().parseFromString(html, 'text/html').querySelectorAll('table')].map(t => mdTable([...t.rows].map(r => [...r.cells].map(c => c.textContent.replace(/\s+/g, ' ').trim())))).filter(Boolean).join('\n\n');
+  else if (txt) {  // spreadsheet cells: every line has the same number of tabs, none starts with one (so indented code is left alone)
+    const lines = txt.replace(/\r?\n$/, '').split(/\r?\n/), tabs = l => (l.match(/\t/g) || []).length;
+    if (lines.length > 1 && tabs(lines[0]) > 0 && lines.every(l => tabs(l) === tabs(lines[0]) && !l.startsWith('\t'))) out = mdTable(lines.map(l => l.split('\t').map(c => c.trim())));
+  }
+  if (!out) return;
+  e.preventDefault(); const s = q.selectionStart, en = q.selectionEnd;
+  q.value = q.value.slice(0, s) + out + q.value.slice(en); q.selectionStart = q.selectionEnd = s + out.length; q.dispatchEvent(new Event('input'));
+});
+
+// ---- load the chosen model in the background so the first answer starts at once ----
+async function warm(m) {
+  m = m || S.model; if (S.device === 'cpu' || busy || !m) return;
+  const r = await post('/api/warm', {model: m, ctx: S.ctx, device: S.device}).catch(() => ({}));
+  if (!r.ok) return;
+  const tick = async () => {
+    const s = await (await fetch('/api/warm?model=' + encodeURIComponent(m))).json().catch(() => ({}));
+    $('fWarm').textContent = s.state === 'loading' ? ' · loading…' : s.state === 'ready' ? ' · ready' : s.state ? ' · ' + s.state : '';
+    if (s.state === 'loading') setTimeout(tick, 1500); else setTimeout(() => { if ($('fWarm').textContent === ' · ready') $('fWarm').textContent = ''; }, 5000);
+  };
+  tick();
+}
+
+async function lib() {
+  const qq = $('libQ').value.trim(); $('libOut').dataset.done = 1;
+  const ps = await (await fetch('/api/papers' + (qq ? '?q=' + encodeURIComponent(qq) : ''))).json();
+  $('libOut').innerHTML = ps.map(p => `<div class="card"><div class="ti">${esc(p.title)} <span class="k">${esc(p.year||'')}</span></div><div class="su">${esc(p.authors)} · <span class="tag">${esc(p.id)}</span></div><div class="su">${esc(p.summary)}</div>
+    <div class="row">${p.pdf ? `<button class="b" onclick="window.open('/api/pdf?id=${encodeURIComponent(p.id)}')">Open PDF</button>` : '<span class="k">no PDF</span>'}<button class="b" onclick='askAbout(${JSON.stringify(p.id)})'>Ask about it</button></div></div>`).join('') || 'No matches.';
+}
+$('libQ').addEventListener('keydown', e => { if (e.key==='Enter') lib(); });
+function askAbout(id) { document.querySelector('#tabs button').click(); q.value = `Read paper ${id} and summarise its method, data and main results, citing the text.`; q.focus(); }
+
+let atLast = null;
+async function atSearch() {
+  const query = $('atQ').value.trim(); if (!query) return; $('atOut').innerHTML = '<div class="k">✻ searching…</div>';
+  const r = await post('/api/atlas/search', {query, limit:20, from_year: +$('atYear').value || null, scope:$('atScope').value});
+  if (r.error) { $('atOut').innerHTML = `<div class="err">${esc(r.error)}</div>`; return; }
+  atLast = r; showPapers(r.collection_id, r.papers, r.warnings); cols();
+}
+function showPapers(cid, papers, warnings=[]) {
+  $('atOut').innerHTML = `<div class="k">collection ${esc(cid)} · ${papers.length} papers</div>` + (warnings||[]).map(w => `<div class="k">${esc(w)}</div>`).join('') +
+    `<div class="row"><button class="b" onclick="atDownload()">Download open PDFs of ticked papers</button><input id="atAskQ" type="text" style="flex:1" placeholder="Ask this collection a question"><button class="b" onclick="atAsk('${cid}')">Ask</button></div><div id="atMsg" class="k"></div>` +
+    papers.map(p => `<div class="card"><label><input type="checkbox" class="atPick" value="${esc(p.id)}"> <span class="ti">${esc(p.title)}</span></label> <span class="k">${esc(p.year||'')} · ${esc(p.venue||'')} · cited ${p.citation_count ?? '?'}</span>
+      <div class="su">${esc(p.authors)}</div>${p.abstract ? `<div class="su">${esc(p.abstract)}</div>` : ''}${p.open_access_url ? '<div class="tag">open PDF available</div>' : ''}</div>`).join('');
+}
+async function atDownload() { const ids = [...document.querySelectorAll('.atPick:checked')].map(x => x.value); if (!ids.length) return;
+  $('atMsg').textContent = 'downloading…'; const r = await post('/api/atlas/download', {paper_ids:ids}); $('atMsg').textContent = r.error || JSON.stringify(r).slice(0, 600); }
+async function atAsk(cid) { const question = $('atAskQ').value.trim(); if (!question) return; $('atMsg').textContent = '✻ asking ' + S.model + ' …';
+  const r = await post('/api/atlas/ask', {collection_id:cid, question, model:S.model}); $('atMsg').textContent = r.error || (r.answer || JSON.stringify(r)).slice(0, 4000); }
+async function cols() { const cs = await (await fetch('/api/atlas/collections')).json();
+  $('atCols').innerHTML = cs.map(c => `<div class="card"><span class="ti">${esc(c.query || c.name || c.id)}</span> <span class="k">${esc(c.created_at||'')} · ${c.count ?? c.paper_count ?? ''}</span> <button class="b" style="float:right" onclick="openCol('${c.id}')">Open</button></div>`).join('') || '<div class="k">None yet.</div>'; }
+async function openCol(id) { const r = await (await fetch('/api/atlas/collection?id=' + id)).json(); showPapers(id, r.papers); window.scrollTo(0,0); }
+async function pull() { const m = $('pullName').value.trim(); if (!m) return; $('pullMsg').textContent = 'starting…';
+  const res = await fetch('/api/ollama/pull', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({model:m})});
+  const reader = res.body.getReader(), dec = new TextDecoder(); let buf='';
+  while (true) { const {value, done} = await reader.read(); if (done) break; buf += dec.decode(value, {stream:true}); const ls = buf.split('\n'); buf = ls.pop();
+    for (const l of ls) { if (!l.trim()) continue; const e = JSON.parse(l); $('pullMsg').textContent = e.error || (e.total ? `${e.status} ${(100*e.completed/e.total||0).toFixed(0)}%` : e.status); } }
+  status(); }
+function approveCard(ev) { const d = say(`<b style="color:var(--accent)">Approve ${esc(ev.kind)}?</b><pre>${esc(ev.text)}</pre><button class="b">Yes</button> <button class="b">No</button>`, 'ap');
+  const [y, n] = d.querySelectorAll('button'); const go = ok => { post('/api/approve', {id:ev.id, ok}); d.querySelectorAll('button').forEach(b => b.remove()); d.insertAdjacentHTML('beforeend', ok ? '<span class="k">approved</span>' : '<span class="k">declined</span>'); };
+  y.onclick = () => go(true); n.onclick = () => go(false); }
+function feedback(question) { const d = say('<span>👍 good</span><span>👎 wrong</span><span class="k">(feedback with a comment is remembered)</span>', 'fb');
+  const [u, w] = d.querySelectorAll('span'); const send_ = rating => { d.innerHTML = `<input type="text" style="width:70%" placeholder="${rating==='up' ? 'what was good (optional, remembered)' : 'what was wrong / what to do instead (remembered)'}"> <button class="b">send</button>`;
+    d.querySelector('button').onclick = () => { const comment = d.querySelector('input').value;
+    post('/api/feedback', {rating, comment, question, answer: history.at(-1)?.content || '', model:S.model}); d.innerHTML = '<span class="k">thanks, noted</span>'; }; };
+  u.onclick = () => send_('up'); w.onclick = () => send_('down'); }
+let SK = [], HS = [];
+async function agents() { SK = await (await fetch('/api/skills')).json(); HS = await (await fetch('/api/harnesses')).json();
+  $('hList').innerHTML = HS.map(h => `<div class="card"><span class="ti">${esc(h.name)}</span> <span class="k">${h.phases.length} phases: ${h.phases.map(p=>p.name).join(' → ')}${h.level?' · level '+h.level:''}</span><div class="su">${esc(h.description)}</div><div class="row"><input type="text" id="hT_${h.name}" style="flex:1" placeholder="task for this harness"><button class="b" onclick="runH('${h.name}')">Run</button></div></div>`).join('');
+  skShow(); $('tHarness').innerHTML = '<option value="">none (plain prompt)</option>' + HS.map(h => `<option>${h.name}</option>`).join(''); }
+function skShow() { const f = $('skQ').value.toLowerCase();
+  $('skList').innerHTML = SK.filter(k => !f || (k.name + k.description).toLowerCase().includes(f)).map(k => `<div class="card"><label class="sk"><input type="checkbox" ${S.skills.includes(k.name)?'checked':''} onchange="skTog('${k.name}', this.checked)"><span class="ti">${esc(k.name)}</span><span class="k">${esc(k.source)}</span></label><div class="su">${esc(k.description)}</div><details class="r"><summary>instructions</summary>${esc(k.body)}</details></div>`).join(''); }
+$('skQ').oninput = skShow;
+function skTog(n, on) { S.skills = on ? [...new Set([...S.skills, n])] : S.skills.filter(x => x !== n); save(); }
+function runH(n) { const t = $('hT_' + n).value.trim(); if (!t) return; document.querySelector('#tabs button').click(); say(`harness ${esc(n)}`, 'meta'); send(t, n); }
+// knowledge graph
+let G = {nodes:[], edges:[]}, P = {}, sel = null;
+const COL = {paper:'#8fb3d9', topic:'#7fb77e', method:'#d97757', concept:'#c9a66b', dataset:'#b48ead', metric:'#88c0d0', claim:'#e06c6c', person:'#a3be8c', project:'#ebcb8b'};
+async function kgLoad() { const r = await (await fetch('/api/kg?q=' + encodeURIComponent($('kgQ').value))).json(); G = r; $('kgStats').textContent = `${r.stats.nodes} nodes · ${r.stats.edges} edges in total`;
+  const cs = await (await fetch('/api/atlas/collections')).json(); $('kgCol').innerHTML = cs.map(c => `<option value="${c.id}">${esc((c.query||c.id).slice(0,50))}</option>`).join('');
+  const W = $('kgSvg').clientWidth || 800, H = 520; G.nodes.forEach(n => P[n.id] ||= {x: W/2 + (Math.random()-.5)*W*.8, y: H/2 + (Math.random()-.5)*H*.8});
+  for (let it = 0; it < 250; it++) { const F = {}; G.nodes.forEach(n => F[n.id] = {x:0, y:0});
+    for (const a of G.nodes) for (const b of G.nodes) { if (a === b) continue; const dx = P[a.id].x-P[b.id].x, dy = P[a.id].y-P[b.id].y, d2 = dx*dx+dy*dy+.01; F[a.id].x += 900*dx/d2; F[a.id].y += 900*dy/d2; }
+    for (const e of G.edges) { if (!P[e.src] || !P[e.dst]) continue; const dx = P[e.dst].x-P[e.src].x, dy = P[e.dst].y-P[e.src].y; F[e.src].x += dx*.02; F[e.src].y += dy*.02; F[e.dst].x -= dx*.02; F[e.dst].y -= dy*.02; }
+    G.nodes.forEach(n => { P[n.id].x = Math.max(20, Math.min(W-20, P[n.id].x + Math.max(-8, Math.min(8, F[n.id].x + (W/2-P[n.id].x)*.003)))); P[n.id].y = Math.max(20, Math.min(H-20, P[n.id].y + Math.max(-8, Math.min(8, F[n.id].y + (H/2-P[n.id].y)*.003)))); }); }
+  kgDraw(); }
+function kgDraw() { const svg = $('kgSvg');
+  svg.innerHTML = G.edges.filter(e => P[e.src] && P[e.dst]).map(e => `<line x1="${P[e.src].x}" y1="${P[e.src].y}" x2="${P[e.dst].x}" y2="${P[e.dst].y}"><title>${esc(e.rel)}: ${esc(e.evidence)}</title></line>`).join('') +
+    G.nodes.map(n => `<g><circle data-id="${esc(n.id)}" cx="${P[n.id].x}" cy="${P[n.id].y}" r="${n.id===sel?9:6}" fill="${COL[n.type]||'#999'}"></circle><text x="${P[n.id].x+9}" y="${P[n.id].y+4}">${esc(n.label.slice(0,32))}</text></g>`).join('');
+  svg.querySelectorAll('circle').forEach(c => { c.onmousedown = e => { const id = c.dataset.id; kgSelect(id); const mv = ev => { const r = svg.getBoundingClientRect(); P[id] = {x: ev.clientX-r.left, y: ev.clientY-r.top}; kgDraw(); }; document.addEventListener('mousemove', mv); document.addEventListener('mouseup', () => document.removeEventListener('mousemove', mv), {once:true}); }; }); }
+function kgSelect(id) { sel = id; const n = G.nodes.find(x => x.id === id); if (!n) return; const es = G.edges.filter(e => e.src===id || e.dst===id);
+  $('kgSel').innerHTML = `<div class="k">${esc(n.id)} · from ${esc(n.source)}</div><div class="row"><input id="sLabel" type="text" value="${esc(n.label)}" style="flex:1"><input id="sType" type="text" value="${esc(n.type)}" style="width:90px"></div><textarea id="sNotes" class="big" style="min-height:60px">${esc(n.notes)}</textarea>
+    <div class="row"><button class="b" onclick="kgSave()">Save</button><button class="b" onclick="kgDel()">Delete node</button><button class="b" onclick="$('eSrc').value='${esc(n.id)}'">Use as edge start</button></div>` +
+    es.map(e => `<div class="su">${esc(e.src===id?'→':'←')} <b>${esc(e.rel)}</b> ${esc(e.src===id?e.dst:e.src)} <span class="k">${esc(e.evidence).slice(0,80)}</span> <span class="tg" onclick="post('/api/kg/delete_edge',{id:${e.id}}).then(kgLoad)">✕</span></div>`).join(''); }
+function kgSave() { post('/api/kg/update_node', {id:sel, label:$('sLabel').value, type:$('sType').value, notes:$('sNotes').value}).then(kgLoad); }
+function kgDel() { post('/api/kg/delete_node', {id:sel}).then(() => { sel = null; kgLoad(); }); }
+function kgAddNode() { const l = $('nLabel').value.trim(); if (l) post('/api/kg/node', {label:l, type:$('nType').value}).then(() => { $('nLabel').value=''; kgLoad(); }); }
+function kgAddEdge() { const g = id => G.nodes.find(n => n.id===id || n.label.toLowerCase()===id.toLowerCase())?.id || id;
+  post('/api/kg/edge', {src:g($('eSrc').value.trim()), rel:$('eRel').value.trim()||'related-to', dst:g($('eDst').value.trim()), evidence:$('eEv').value}).then(kgLoad); }
+function kgImport() { $('kgStats').textContent = 'importing…'; post('/api/kg/import_atlas', {collection_id:$('kgCol').value}).then(kgLoad); }
+// timers
+async function tLoad() { if (!HS.length) await agents(); $('tModel').innerHTML = models.map(m => `<option ${m===S.model?'selected':''}>${m}</option>`).join('');
+  const r = await (await fetch('/api/tasks')).json();
+  $('tList').innerHTML = r.tasks.map(t => `<div class="card"><span class="ti">${esc(t.title)}</span> <span class="tag">${esc(t.status)}${r.running===t.id?' (running now)':''}</span> <span class="k">due ${esc(t.due)}${t.repeat_minutes?' · every '+t.repeat_minutes+' min':''} · ${esc(t.model)}${t.harness?' · harness '+esc(t.harness):''}${t.min_gpu_mb?' · GPU '+t.min_gpu_mb+' MB':''}</span>
+    <div class="su">${esc(t.prompt.slice(0,200))}</div>${t.runs.map(x => `<div class="su">${esc(x.at)} ${esc(x.status)} on ${esc(x.device)} · <a href="/api/task_result?path=${encodeURIComponent(x.result)}" target="_blank" style="color:var(--tool)">result</a></div>`).join('')}
+    <div class="row">${r.running===t.id ? `<button class="b" style="border-color:var(--err)" onclick="post('/api/tasks/stop',{id:'${t.id}'}).then(()=>setTimeout(tLoad,1500))">■ Stop</button>` : `<button class="b" onclick="post('/api/tasks/run_now',{id:'${t.id}'}).then(tLoad)">Run now</button>`}<button class="b" onclick="post('/api/tasks/cancel',{id:'${t.id}'}).then(tLoad)">Delete</button></div></div>`).join('') || '<div class="k">None.</div>'; }
+async function tAdd() { const r = await post('/api/tasks/add', {title:$('tTitle').value||'task', when:$('tWhen').value||'in 1m', prompt:$('tPrompt').value, harness:$('tHarness').value, model:$('tModel').value,
+  repeat_minutes:+$('tRepeat').value, min_gpu_mb:+$('tGpu').value, gpu_wait_min:+$('tWait').value, if_no_gpu:$('tNoGpu').value, unload_others:$('tUnload').checked, stop_after:$('tStop').checked,
+  options:{level:S.level, approval:'manual', code:false, tools:true, skills:S.skills}});
+  $('tMsg').textContent = r.error || 'scheduled for ' + r.due; tLoad(); }
+// context and memory
+function ctxLoad() { $('cHist').innerHTML = history.map((m,i) => `<div class="card"><span class="tag">${m.role}${m.tool_name?' '+esc(m.tool_name):''}</span> <span class="tg" onclick="history.splice(${i},1);ctxLoad()">delete</span> <span class="tg" onclick="ctxEdit(${i})">edit</span><div class="su" style="white-space:pre-wrap">${esc((m.content||'').slice(0,600))}${(m.content||'').length>600?' …':''}</div></div>`).join('') || 'Empty: start a chat.';
+  fetch('/api/notes').then(r=>r.json()).then(r => $('cNotes').value = r.text); memLoad(); }
+function ctxEdit(i) { const c = $('cHist').children[i]; c.innerHTML = `<textarea class="big">${esc(history[i].content)}</textarea><button class="b">Save</button>`; c.querySelector('button').onclick = () => { history[i].content = c.querySelector('textarea').value; ctxLoad(); }; }
+async function memLoad() { const ms = await (await fetch('/api/memory')).json();
+  $('mList').innerHTML = ms.map(m => `<div class="card"><span class="tag">${esc(m.type)}</span> <span class="k">${esc(m.created)} · ${esc(m.source)}</span> <span class="tg" onclick="memEdit('${m.id}')">edit</span> <span class="tg" onclick="post('/api/memory',{delete:'${m.id}'}).then(memLoad)">delete</span><div class="su">${esc(m.text)}</div></div>`).join('') || '<div class="k">Nothing yet.</div>'; }
+function memEdit(id) { $('mNew').value = ''; $('mNew').placeholder = 'type the new text, then Add (replaces ' + id + ')'; $('mNew').dataset.edit = id; $('mNew').focus(); }
+function memAdd() { const t = $('mNew').value.trim(); const ed = $('mNew').dataset.edit; delete $('mNew').dataset.edit; if (t) post('/api/memory', ed ? {edit:ed, text:t} : {text:t, type:$('mType').value}).then(() => { $('mNew').value=''; memLoad(); }); }
+async function pickFolder() { const r = await post('/api/pick_folder'); if (r.path) { const a = await post('/api/folder', {add:r.path}); if (a.error) alert(a.error); status(); } }
+async function brSave() { await post('/api/browser/sites', {allow_all:$('brAll').checked, sites:$('brSites').value.split(',').map(x=>x.trim()).filter(Boolean)}); $('brMsg').textContent='saved'; }
+fetch('/api/browser/sites').then(r=>r.json()).then(c => { $('brAll').checked = c.allow_all; $('brSites').value = c.sites.join(', '); });
+async function projLoad() { const ps = await (await fetch('/api/projects')).json();
+  $('fProj').innerHTML = '<option value="">none</option>' + Object.keys(ps).map(n => `<option ${n===S.project?'selected':''}>${esc(n)}</option>`).join('') + '<option value="__add">+ add folder…</option>';
+  $('sProj').innerHTML = Object.entries(ps).map(([n,p]) => `<div class="row"><b style="width:200px">${esc(n)}</b><span style="flex:1" class="k">${esc(p.folder)}</span><button class="b" onclick='post("/api/projects",{remove:${JSON.stringify(n)}}).then(projLoad)'>remove</button></div>`).join('') || '<div class="k">None yet.</div>'; }
+async function libLoad() { const l = await (await fetch('/api/library')).json(); $('libPath').value = l.path; $('libInfo').textContent = `${l.papers} papers, ${l.pdfs} PDFs · the agent can always read and add to this library (default ${l.default})`; }
+async function libPick() { const r = await post('/api/pick_folder'); if (r.path) $('libPath').value = r.path; }
+async function libSave(dflt) { const r = await post('/api/library', {path: dflt ? '' : $('libPath').value.trim()}); if (r.error) say('library not changed: ' + r.error, 'err'); else say('paper library: ' + r.path, 'meta'); libLoad(); }
+libLoad();
+async function pickProj() { const r = await post('/api/pick_folder'); if (r.path) $('pFolder').value = r.path; }
+async function projAdd(folder, name) {
+  folder = (folder || '').trim(); if (!folder) { say('project: choose a folder first', 'err'); return null; }
+  name = (name || '').trim() || folder.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+  const r = await post('/api/projects', {name, folder});
+  if (r.error) { say('project not added: ' + r.error, 'err'); return null; }
+  S.project = name; save(); await projLoad(); say('project: ' + name + ' (the agent may write only in ' + folder + ', the paper library and its own app)', 'meta'); return name;
+}
+async function addProj() { if (await projAdd($('pFolder').value, $('pName').value)) { $('pName').value = ''; $('pFolder').value = ''; } }
+$('fProj').onchange = async e => {
+  if (e.target.value === '__add') { const r = await post('/api/pick_folder'); if (r.path) await projAdd(r.path); else projLoad(); q.focus(); return; }
+  S.project = e.target.value; save(); say('project: ' + (S.project || 'none'), 'meta'); q.focus(); };
+projLoad();
+function addFolder() { const f = $('newFolder').value.trim(); if (f) post('/api/folder', {add:f}).then(r => { if (r.error) alert(r.error); $('newFolder').value=''; status(); }); }
+$('fModel').onchange = e => { S.model = e.target.value; save(); say(`model set to ${esc(S.model)}`, 'meta'); q.focus(); warm(S.model); };
+$('fDev').onchange = e => { S.device = e.target.value; save(); q.focus(); };
+$('fThink').onclick = () => { S.think = !S.think; save(); };
+$('fLevel').onchange = e => { S.level = e.target.value; save(); q.focus(); }; $('fMode').onchange = e => { S.approval = e.target.value; save(); say(S.approval==='auto' ? 'auto mode: edits and commands run without asking (delete, push, reset and force are still asked)' : 'manual mode: every edit and command needs your approval', 'meta'); q.focus(); };
+$('fCode').onclick = () => { S.code = !S.code; save(); if (S.code) say('code on: the model may edit files and run commands in added folders (' + S.approval + ' mode)', 'meta'); };
+$('fBrowser').onclick = () => { S.browser = !S.browser; save(); }; $('fTools').onclick = () => { S.tools = !S.tools; save(); };
+$('fClaude').onclick = () => { S.claude = !S.claude; save(); if (S.claude) say('Claude hand-off on: each hand-off uses your Claude plan.', 'meta'); };
+$('fCtx').onchange = e => { S.ctx = e.target.value; save(); q.focus(); };
+function runHNow(h, t) { if (!t) { say('usage: /run HARNESS TASK', 'meta'); return; } say(`harness ${esc(h)}`, 'meta'); send(t, h); }
+foot(); status(); setInterval(status, 15000); q.focus();
+
+// ===== side panel (apps, browser, tasks, models) =====
+let _sPanel = { procs: [], browser_open: false, loaded: [], tasks: [], running: null };
+function togglePanel() {
+  const s = $('side');
+  const on = !s.classList.contains('on');
+  s.classList.toggle('on', on);
+  $('panelToggle').classList.toggle('on', on);
+  if (on) sPanel();
+}
+window.addEventListener('keydown', e => { if (e.key === 'Panel' || ((e.ctrlKey||e.altKey) && e.key === '\\')) { e.preventDefault(); togglePanel(); } });
+
+function sPanelRender() {
+  // browser
+  const br = $('sBrStatus');
+  if (br) br.innerHTML = _sPanel.browser_open ? '<span class="tag">open</span>' : '<span class="waiting">closed</span>';
+  // procs
+  const q = ($('sProcQ')?.value || '').toLowerCase().trim();
+  const list = $('sProcList');
+  if (list) {
+    let procs = _sPanel.procs;
+    if (q) procs = procs.filter(p => p.name.toLowerCase().includes(q));
+    procs.sort((a,b) => a.name.localeCompare(b.name));
+    list.innerHTML = procs.length
+      ? procs.map(p => `<div class="row2"><span class="nm" title="${esc(p.name)} (pid ${p.pid})">${esc(p.name)}</span><span class="st">${p.pid}</span></div>`).join('')
+      : '<div class="empty">No matching processes.</div>';
+  }
+  // tasks
+  const tl = $('sTaskList');
+  if (tl) {
+    const tasks = _sPanel.tasks || [];
+    tl.innerHTML = tasks.length
+      ? tasks.map(t => `<div class="task">
+          <span class="ti">${esc(t.title)}</span> <span class="${t.status}">${esc(t.status)}${t.id===_sPanel.running?' ●':''}</span>
+          <div class="sub">due ${esc(t.due)}${t.repeat_minutes?' · every '+t.repeat_minutes+' min':''} · ${esc(t.model)}${t.harness?' · harness '+esc(t.harness):''}</div>
+          ${t.runs && t.runs.length ? `<div class="sub">last: ${esc(t.runs[t.runs.length-1].at)} ${esc(t.runs[t.runs.length-1].status)}</div>` : ''}
+          <div class="btns">${t.id===_sPanel.running ? `<button onclick="post('/api/tasks/stop',{id:'${t.id}'}).then(()=>setTimeout(sPanel,1500))">■ Stop</button>` : `<button onclick="post('/api/tasks/run_now',{id:'${t.id}'}).then(sPanel)">Run now</button>`}<button onclick="post('/api/tasks/cancel',{id:'${t.id}'}).then(sPanel)">Delete</button></div>
+        </div>`).join('')
+      : '<div class="empty">No scheduled tasks.</div>';
+  }
+  // models
+  const ml = $('sModels');
+  if (ml) {
+    ml.innerHTML = _sPanel.loaded.length
+      ? _sPanel.loaded.map(m => `<div class="row2"><span class="nm">${esc(m.name)}</span><span class="tag">${m.gpu?'GPU':'CPU'}</span></div>`).join('')
+      : '<div class="empty">No models loaded.</div>';
+  }
+}
+async function sPanel() {
+  try {
+    const [st, tk] = await Promise.all([
+      (await fetch('/api/status')).json(),
+      (await fetch('/api/tasks')).json()
+    ]);
+    _sPanel = {
+      procs: st.procs || [],
+      browser_open: !!st.browser_open,
+      loaded: st.loaded || [],
+      tasks: tk.tasks || [],
+      running: tk.running || null
+    };
+  } catch (e) { /* keep previous */ }
+  sPanelRender(); mdLoad();
+}
+let _md = {files: [], project: null, cur: null};
+const fmtAgo = t => { const s = Date.now() / 1000 - t; return s < 3600 ? Math.max(1, Math.round(s / 60)) + 'm' : s < 86400 ? Math.round(s / 3600) + 'h' : Math.round(s / 86400) + 'd'; };
+async function mdLoad(force) {
+  const p = S.project || ''; if (!force && _md.project === p) return;
+  _md.project = p; _md.files = [];
+  if (!p) { $('sMdProj').textContent = ''; $('sMdList').innerHTML = '<div class="row2 k">Choose a project in the footer to see its Markdown files.</div>'; return; }
+  $('sMdProj').textContent = '· ' + p; $('sMdList').innerHTML = '<div class="row2 k">loading…</div>';
+  const r = await (await fetch('/api/mdfiles?project=' + encodeURIComponent(p))).json().catch(() => ({files: []}));
+  _md.files = r.files || []; mdRender();
+}
+function mdRender() {
+  const f = ($('sMdQ').value || '').toLowerCase(), fs = _md.files.filter(x => x.rel.toLowerCase().includes(f)).slice(0, 300);
+  if (!_md.project) return;
+  $('sMdList').innerHTML = fs.map(x => `<div class="row2 mdf" data-rel="${escA(x.rel)}" title="${escA(x.rel)}"><span class="nm">${esc(x.rel)}</span><span class="st">${fmtAgo(x.mtime)}</span></div>`).join('') || '<div class="row2 k">No Markdown files.</div>';
+}
+$('sMdList').addEventListener('click', e => { const d = e.target.closest('.mdf'); if (d) mdOpen(d.dataset.rel); });
+async function mdOpen(rel) {
+  const r = await (await fetch(`/api/mdfile?project=${encodeURIComponent(_md.project)}&rel=${encodeURIComponent(rel)}`)).json().catch(e => ({error: String(e)}));
+  if (r.error) { say('could not open ' + esc(rel) + ': ' + esc(r.error), 'err'); return; }
+  _md.cur = {rel, text: r.text}; $('sMdName').textContent = rel; $('sMdName').title = r.path; $('sMdBody').innerHTML = md(r.text);
+  $('side').classList.add('mdopen'); $('sMdBody').scrollTop = 0;
+}
+function mdClose() { $('side').classList.remove('mdopen'); }
+function mdAttach() { if (!_md.cur) return; atts.push({name: _md.cur.rel.split('/').pop(), text: _md.cur.text.slice(0, 60000)}); showAtt(); q.focus(); }
+function mdCopy(b) { if (_md.cur) navigator.clipboard.writeText(_md.cur.text).then(() => { b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy'; }, 1200); }); }
+$('fProj').addEventListener('change', () => { if ($('side').classList.contains('on')) mdLoad(true); });
+// poll while the panel is open
+let _sTimer = null;
+const _origToggle = togglePanel;
+togglePanel = function() {
+  const willBe = !$('side').classList.contains('on');
+  _origToggle();
+  if (willBe) { _sTimer = setInterval(sPanel, 8000); sPanel(); }
+  else if (_sTimer) { clearInterval(_sTimer); _sTimer = null; }
+};
+// auto-open the panel once so first paint is clean
+setTimeout(() => warm(), 1200);  // load the chosen model while you type the first question
+if (localStorage.lrbPanelOn === '1') { $('side').classList.add('on'); $('panelToggle').classList.add('on'); _sTimer = setInterval(sPanel, 8000); sPanel(); }
+
+// ---------------------------------------------------------------- Goals
+let gCur = null, gTimer = null;
+async function gLoad() {
+  const ps = await (await fetch('/api/projects')).json();
+  gProjects = Object.keys(ps); gModels = models;
+  $('gProj').innerHTML = Object.keys(ps).map(n => `<option ${n===S.project?'selected':''}>${esc(n)}</option>`).join('');
+  const opt = sel => models.map(m => `<option ${m===sel?'selected':''}>${esc(m)}</option>`).join('');
+  $('gModel').innerHTML = opt(S.model); $('gCritic').innerHTML = opt(S.model);
+  const d = await (await fetch('/api/goals')).json();
+  $('gOver').innerHTML = '<option value="auto">auto (fastest small model)</option>' + (d.overseers||[]).map(o => `<option value="${esc(o.model)}">${esc(o.label)}</option>`).join('');
+  $('gList').innerHTML = ((d.goals||[]).map(g => `<div class="row" style="cursor:pointer" onclick="gOpen('${g.id}')"><b style="width:130px">${esc(g.status)}</b>
+    <span style="flex:1">${esc(g.goal.slice(0,140))}</span><span class="k">round ${g.round} · ${g.met}/${g.checks} checks · ${esc(g.model)}</span></div>`).join('') || '<div class="k">No goals yet.</div>')
+    + ((d.deleted||[]).length ? '<details><summary class="k">deleted goals (' + d.deleted.length + ')</summary>' + d.deleted.map(g => `<div class="row"><span class="k" style="flex:1">${esc(g.goal.slice(0,120))}</span><button class="b" onclick="gRestore('${g.id}')">Restore</button></div>`).join('') + '</details>' : '');
+  if (gCur) gOpen(gCur);
+}
+async function gCreate() {
+  const goal = $('gGoal').value.trim(); if (!goal) return;
+  const r = await post('/api/goals/create', {goal, project:$('gProj').value, model:$('gModel').value, critic_model:$('gCritic').value,
+    overseer_model:$('gOver').value, hours:+$('gHours').value||0, round_minutes:+$('gRound').value||20});
+  $('gMsg').textContent = r.ok ? ' started: the planner proposes checks, then waits for your approval' : ' ' + r.error;
+  if (r.ok) { $('gGoal').value = ''; gCur = r.id; gLoad(); }
+}
+const GN = {queue:[60,40,'queued'], plan:[180,40,'plan + critic'], approve:[320,40,'your approval'], worker:[470,40,'worker round'],
+  checks:[620,40,'app runs checks'], critic:[770,40,'critic'], judge:[910,40,'judge (quotes)'],
+  won:[910,150,'WON'], switch:[620,150,'switch model'], replan:[770,150,'introspection 180°'], job:[470,150,'job running'], over:[320,150,'CPU overseer']};
+const GE = [['queue','plan'],['plan','approve'],['approve','worker'],['worker','checks'],['checks','critic'],['critic','judge'],
+  ['judge','won','all pass ×2'],['judge','worker','next round',1],['judge','replan','2 failed rounds'],['replan','switch','every 4: new model'],
+  ['switch','worker','',1],['replan','worker','new plan',1],['worker','job','start_job + wait_job'],['job','over',''],['over','job','',1],['job','checks','wake']];
+function gGraph(node) {
+  const W = 110, H = 34, ctr = k => GN[k];
+  let edges = GE.map(([a,b,l,back]) => { const [x1,y1] = ctr(a), [x2,y2] = ctr(b); let d;
+    if (a==='judge' && b==='worker') d = `M${x1},${y1-H/2} C${x1},${-8} ${x2},${-8} ${x2},${y2-H/2}`;
+    else if (back && y1===y2) d = `M${x1-W/2},${y1+6} L${x2+W/2},${y2+6}`;
+    else if (y1===y2) d = `M${x1+(x2>x1?W/2:-W/2)},${y1} L${x2+(x2>x1?-W/2:W/2)},${y2}`;
+    else if (x1===x2) d = `M${x1+(back?8:-8)},${y1+(y2>y1?H/2:-H/2)} L${x2+(back?8:-8)},${y2+(y2>y1?-H/2:H/2)}`;
+    else d = `M${x1},${y1+(y2>y1?H/2:-H/2)} L${x2},${y2+(y2>y1?-H/2:H/2)}`;
+    const lx = (x1+x2)/2, ly = a==='judge'&&b==='worker' ? 4 : (y1+y2)/2 - 6;
+    return `<path d="${d}"/>` + (l ? `<text class="lb" x="${lx}" y="${ly}">${esc(l)}</text>` : ''); }).join('');
+  const nodes = Object.entries(GN).map(([k,[x,y,l]]) => `<g class="n ${k===node?'on':''} ${k==='won'&&node==='won'?'won':''}"><rect x="${x-W/2}" y="${y-H/2}" width="${W}" height="${H}"/><text x="${x}" y="${y}">${esc(l)}</text></g>`).join('');
+  return `<svg class="gwf" viewBox="0 -12 980 200"><defs><marker id="gar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--muted,#888);stroke:none"/></marker></defs>${edges}${nodes}</svg>`;
+}
+function gRounds(hist) {
+  const col = h => h.suspect ? '#e66' : h.passed.length ? '#6c9' : h.progress==='good' ? '#9d7' : h.progress==='some' ? '#db6' : '#777';
+  return '<div class="grounds">' + (hist||[]).map(h => `<span style="background:${col(h)}" title="round ${h.round} · ${esc(h.t)} · ${esc(h.model)} · ${h.calls} tool calls · progress ${h.progress}${h.suspect?' · INTEGRITY SUSPECT':''}${h.passed.length?' · passed '+h.passed.join(','):''}">${h.round}</span>`).join('') + '</div>';
+}
+let gEditing = null;
+async function gOpen(id) {
+  gCur = id; clearTimeout(gTimer);
+  const r = await fetch('/api/goal?id=' + id); if (!r.ok) return;
+  const d = await r.json(), g = d.goal;
+  if (gEditing && (gEditing === id || gEditing === 'edit:' + id) && document.getElementById('gChecks')) return;  // keep your edits in an open form
+  gData = d;
+  gEditing = g.status === 'awaiting_approval' ? id : null;
+  const active = ['planning','running','waiting_job','queued'].includes(g.status);
+  let h = `<h3>${esc(g.status)} · round ${g.round} · worker ${esc(g.model)} · critic ${esc(g.critic_model)} · overseer ${esc(g.overseer_model||'rules only')}${g.deadline?' · until '+esc(g.deadline.replace('T',' ')):' · no time limit'}</h3>
+    <div class="k" style="margin-bottom:4px">${esc(g.goal)}</div>` + gGraph(d.node) + gRounds(g.history) +
+    `<div class="row">${active?`<button class="b" onclick="gCtl('pause')">Pause</button> <button class="b" onclick="gCtl('stop')">Stop</button>`:`<button class="b" onclick="gCtl('resume')">Resume</button>`}
+     <input id="gSay" type="text" placeholder="instruction for the worker (read at its next step)" style="flex:1"><button class="b" onclick="gSay()">Send</button>
+     <button class="b" onclick="gEditOpen()">Edit</button> <button class="b" onclick="gDelete()">Delete</button></div>
+     <div class="k">mode: <b>${g.auto === false ? 'stops for you when a check looks wrong' : 'auto (never waits for you; checks stay as you locked them)'}</b> · project ${esc(g.project)} · worker ${esc(g.model)} · rounds ${g.round_minutes} min${g.env ? ' · Python ' + esc(g.env) : ''}</div>
+     <div id="gEdit"></div>`;
+  if (g.status === 'awaiting_approval' && g.proposal) {
+    const pr = g.proposal;
+    h += `<h3>Approve the checks <span class="k">(edit them; after approval they are locked, the app runs them itself, and the files below cannot be changed by the agents)</span></h3>
+      ${pr.objections?.length ? '<div class="k">Critic: ' + pr.objections.map(esc).join(' · ') + '</div>' : ''}
+      <div id="gChecks" class="gedit">${pr.checks.map((c,i) => gCheckRow(c,i)).join('')}</div>
+      <button class="b" onclick="document.getElementById('gChecks').insertAdjacentHTML('beforeend', gCheckRow({},Date.now()))">+ check</button>
+      <div class="row">protected paths (one per line):</div><div class="gedit"><textarea id="gProt">${esc((pr.protect||[]).join('\n'))}</textarea></div>
+      <div class="k">Plan: ${(pr.plan||[]).map((x,i) => (i+1)+'. '+esc(x)).join(' ')}</div>
+      <div class="row"><button class="b" onclick="gApprove()">Approve and start</button> <input id="gRe" type="text" placeholder="or: what to change, then ask for a new proposal" style="flex:1"><button class="b" onclick="gCtl('replan', $('gRe').value)">New proposal</button></div>`;
+  } else if (g.checks?.length) {
+    h += '<h3>Checks (run by the app)</h3>' + g.checks.map(c => `<div class="gchk">${c.status==='met'?'✅':'⬜'} <b>${esc(c.id)}</b> ${esc(c.text)}<br><span class="k">runs <code>${esc(c.verify)}</code> · passes if ${esc(c.pass_if)}${c.evidence?' · evidence: <code>'+esc(c.evidence.slice(0,200))+'</code>':''}</span></div>`).join('')
+      + (g.protect?.length ? `<div class="k">Protected: ${g.protect.map(esc).join(', ')}</div>` : '');
+  }
+  const live = (d.live||[]).slice(-14).map(e => e.type==='tool_call' ? `<div class="k">→ ${esc(e.name)} ${esc(JSON.stringify(e.args||{}).slice(0,160))}</div>`
+      : e.type==='tool_result' ? `<div class="k" style="margin-left:14px;white-space:pre-wrap">${esc((e.text||'').slice(-300))}</div>`
+      : e.type==='token' ? `<div>${esc((e.text||'').slice(-600))}</div>` : `<div class="k">${esc(e.text||'')}</div>`).join('');
+  if (live) h += '<h3>Now</h3>' + live;
+  h += '<h3>Journal</h3><div class="md">' + md(d.journal.split('\n## ').slice(-6).join('\n## ')) + '</div>';
+  $('gDetail').innerHTML = h;
+  if (active && $('goalView').classList.contains('on')) gTimer = setTimeout(() => gOpen(id), 4000);
+}
+let gData = null;
+function gEditOpen() {
+  const g = gData.goal;
+  const opts = (cur) => [...new Set([cur, ...gModels])].map(m => `<option ${m===cur?'selected':''}>${esc(m)}</option>`).join('');
+  gEditing = 'edit:' + g.id; clearTimeout(gTimer);
+  $('gEdit').innerHTML = `<h3>Edit this goal <span class="k">(saved as your input; checks and protected files are locked again as you save them)</span></h3>
+    <div class="gedit"><textarea id="geGoal" rows="6">${esc(g.goal)}</textarea></div>
+    <div class="row">project <select id="geProj">${(gProjects||[]).map(p => `<option ${p===g.project?'selected':''}>${esc(p)}</option>`).join('')}</select>
+      worker <select id="geModel">${opts(g.model)}</select> critic <select id="geCritic">${opts(g.critic_model)}</select></div>
+    <div class="row">round minutes <input id="geMin" type="number" value="${g.round_minutes}" style="width:70px"> time limit (h, 0 = none) <input id="geHours" type="number" value="${g.hours||0}" style="width:70px">
+      <label><input id="geAuto" type="checkbox" ${g.auto === false ? '' : 'checked'}> auto mode (never wait for me)</label></div>
+    <div class="row">Python environment <input id="geEnv" type="text" value="${esc(g.env||'')}" placeholder="(automatic)" style="flex:1"></div>
+    <div id="gChecks" class="gedit">${(g.checks||[]).map((c,i) => gCheckRow(c,i)).join('')}</div>
+    <button class="b" onclick="document.getElementById('gChecks').insertAdjacentHTML('beforeend', gCheckRow({},Date.now()))">+ check</button>
+    <div class="row">protected paths (one per line):</div><div class="gedit"><textarea id="gProt">${esc((g.protect||[]).join('\n'))}</textarea></div>
+    <div class="row"><button class="b" onclick="gEditSave()">Save</button> <button class="b" onclick="gEditing=null; gOpen(gCur)">Cancel</button></div>`;
+}
+async function gEditSave() {
+  const checks = [...document.querySelectorAll('#gChecks [data-ck]')].map(r => { const [a,b,c] = r.querySelectorAll('input'); return {text:a.value, verify:b.value, pass_if:c.value}; }).filter(c => c.text && c.verify);
+  const r = await post('/api/goals/edit', {id: gCur, goal: $('geGoal').value, checks, protect: $('gProt').value.split('\n').map(x => x.trim()).filter(Boolean),
+    env: $('geEnv').value.trim(), settings: {project: $('geProj').value, model: $('geModel').value, critic_model: $('geCritic').value,
+    round_minutes: +$('geMin').value, hours: +$('geHours').value, auto: $('geAuto').checked}});
+  if (!r.ok) return alert(r.error);
+  gEditing = null; gOpen(gCur);
+}
+async function gDelete() {
+  if (!confirm('Delete this goal? It stops, and its folder moves to the deleted goals (you can restore it).')) return;
+  let r = await post('/api/goals/delete', {id: gCur});
+  if (!r.ok && /stopping/.test(r.error||'')) { await new Promise(x => setTimeout(x, 6000)); r = await post('/api/goals/delete', {id: gCur}); }
+  if (!r.ok) return alert(r.error);
+  gCur = null; $('gDetail').innerHTML = ''; gLoad();
+}
+async function gRestore(id) { const r = await post('/api/goals/restore', {id}); if (!r.ok) alert(r.error); gLoad(); }
+let gProjects = [], gModels = [];
+function gCheckRow(c, i) { return `<div class="row" data-ck="${i}"><input type="text" placeholder="what it proves" value="${esc(c.text||'')}" style="flex:2">
+  <input type="text" placeholder="command the app runs" value="${esc(c.verify||'')}" style="flex:3"><input type="text" placeholder="passes if" value="${esc(c.pass_if||'')}" style="flex:2"></div>${c.dry_run?`<div class="k" style="white-space:pre-wrap;margin:-2px 0 6px 8px">tried now → ${esc(c.dry_run.slice(0,300))}</div>`:''}`; }
+async function gApprove() {
+  const checks = [...document.querySelectorAll('#gChecks [data-ck]')].map(r => { const [a,b,c] = r.querySelectorAll('input'); return {text:a.value, verify:b.value, pass_if:c.value}; }).filter(c => c.text && c.verify);
+  const r = await post('/api/goals/approve', {id:gCur, checks, protect:$('gProt').value.split('\n').map(x => x.trim()).filter(Boolean)});
+  if (!r.ok) alert(r.error); gEditing = null; gOpen(gCur);
+}
+async function gCtl(what, comment='') { await post('/api/goals/' + what, {id:gCur, comment}); gLoad(); }
+async function gSay() { const t = $('gSay').value.trim(); if (!t) return; const r = await post('/api/goals/say', {id:gCur, text:t}); $('gSay').value = ''; $('gSay').placeholder = r.note || r.error; }
+</script>
+</body>
+</html>

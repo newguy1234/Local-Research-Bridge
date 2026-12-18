@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Local Research Bridge: save papers",
+  "short_name": "Paper library",
+  "version": "1.0.0",
+  "description": "Save the paper you are viewing, or a PDF link, into your Local Research Bridge paper library (runs only on this PC).",
+  "action": {
+    "default_title": "Save this paper to the library",
+    "default_popup": "popup.html",
+    "default_icon": {"16": "icon16.png", "32": "icon32.png", "48": "icon48.png", "128": "icon128.png"}
+  },
+  "icons": {"16": "icon16.png", "32": "icon32.png", "48": "icon48.png", "128": "icon128.png"},
+  "background": {"service_worker": "background.js", "type": "module"},
+  "permissions": ["activeTab", "scripting", "contextMenus", "storage", "notifications"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "optional_host_permissions": ["https://*/*", "http://*/*"]
+}

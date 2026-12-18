@@ -1,0 +1,25 @@
+{
+ "name": "coder",
+ "description": "General coding harness: read the code, plan, make small reviewed edits with your approval, run the tests, and report honestly (needs 'code' on in the footer).",
+ "level": "deep",
+ "phases": [
+  {
+   "name": "understand",
+   "prompt": "Coding task: {task}\\nFind and read the relevant files (search_files, list_dir, read_file). Describe how the code works now, where the change goes, and how it is tested. Do not edit yet."
+  },
+  {
+   "name": "plan",
+   "skill": "experiment-plan",
+   "prompt": "Task: {task}\\nUnderstanding:\\n{understand}\\nWrite a short plan: the edits (file, what changes), the tests to run, and anything that would change an experimental control or delete data (list these as needing the user's approval)."
+  },
+  {
+   "name": "implement",
+   "prompt": "Task: {task}\\nPlan:\\n{plan}\\nMake the edits with edit_file / write_file (small, one concern each), then run the tests or a real-input check with run_command. Fix failures by fixing the code, never by weakening tests. Report each command's result."
+  },
+  {
+   "name": "review",
+   "skill": "code-review",
+   "prompt": "Task: {task}\\nWhat was done:\\n{implement}\\nRe-read the changed files and review the change for bugs and leaks. Then report plainly: what changed, what was tested and passed, what was not tested."
+  }
+ ]
+}

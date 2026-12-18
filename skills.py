@@ -1,0 +1,29 @@
+"""Skills: instruction packs (SKILL.md with name/description front matter), like Claude's.
+Loaded from ./skills, ~/.claude/skills and any folder listed in skills_paths.json."""
+import json
+import re
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def roots():
+    r = [HERE / "skills", Path.home() / ".claude" / "skills"]
+    extra = HERE / "skills_paths.json"
+    if extra.exists():
+        r += [Path(p) for p in json.loads(extra.read_text(encoding="utf-8"))]
+    return r
+
+
+def load():
+    out = {}
+    for root in roots():
+        for f in sorted(root.glob("*/SKILL.md")) if root.exists() else []:
+            text = f.read_text(encoding="utf-8", errors="replace")
+            m = re.match(r"---\s*\n(.*?)\n---\s*\n(.*)", text, re.S)
+            meta, body = ({}, text) if not m else (dict(
+                (k.strip(), v.strip()) for k, v in (l.split(":", 1) for l in m.group(1).splitlines() if ":" in l)), m.group(2))
+            name = meta.get("name") or f.parent.name
+            out.setdefault(name, {"name": name, "description": meta.get("description", "")[:400], "body": body.strip(),
+                                  "path": str(f), "source": "app" if root == HERE / "skills" else str(root)})
+    return out

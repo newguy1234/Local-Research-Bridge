@@ -1,0 +1,7 @@
+pypdf==7.4.1
+mcp==2.3.0
+requests==2.34.2
+networkx==3.6.1
+pymupdf==2.2
+playwright==1.66.0
+pywebview==6.2.1

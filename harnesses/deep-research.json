@@ -1,0 +1,30 @@
+{
+ "name": "deep-research",
+ "description": "Answer a research question with the library and recent papers: plan, search, read, synthesise, check citations.",
+ "phases": [
+  {
+   "name": "plan",
+   "prompt": "Task: {task}\nWrite a short research plan: 3-5 sub-questions and the search terms for each. Do not answer yet."
+  },
+  {
+   "name": "library",
+   "skill": "deep-research",
+   "prompt": "Task: {task}\nPlan:\n{plan}\nSearch the paper library for each sub-question (search_papers) and read the most relevant papers (read_paper). Report findings per sub-question with paper ids."
+  },
+  {
+   "name": "recent",
+   "skill": "atlas-literature-search",
+   "prompt": "Task: {task}\nWhat the library gave:\n{library}\nUse atlas_search to find recent papers the library lacks (2-3 queries). Report the most relevant new ones with ids and what they add."
+  },
+  {
+   "name": "synthesis",
+   "skill": "deep-research",
+   "prompt": "Task: {task}\nLibrary findings:\n{library}\nRecent papers:\n{recent}\nWrite the cited synthesis: answer each sub-question, agreement, disagreement, open questions, reading list."
+  },
+  {
+   "name": "check",
+   "skill": "citation-check",
+   "prompt": "Check every citation in this synthesis against the library (search_papers / read_paper) and return the corrected synthesis followed by the check table:\n{synthesis}"
+  }
+ ]
+}

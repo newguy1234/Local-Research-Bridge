@@ -1,0 +1,30 @@
+{
+ "name": "paper-writer",
+ "description": "Write a paper section: outline, draft from sources, referee it, revise, proofread.",
+ "phases": [
+  {
+   "name": "outline",
+   "prompt": "Task: {task}\nGather what you need (search_files / read_file for the user's notes and results, search_papers for citations). Write a paragraph-by-paragraph outline: the point of each paragraph and its evidence (file or paper id)."
+  },
+  {
+   "name": "draft",
+   "skill": "plain-edit",
+   "prompt": "Task: {task}\nOutline:\n{outline}\nWrite the section in plain academic prose. Every number from a file, every citation a library paper id; missing facts as [?]."
+  },
+  {
+   "name": "referee",
+   "skill": "referee",
+   "prompt": "Review this draft as a referee:\n{draft}"
+  },
+  {
+   "name": "revise",
+   "skill": "de-ai",
+   "prompt": "Draft:\n{draft}\nReferee report:\n{referee}\nRevise the draft to answer the major and minor points you can fix with the available evidence; list the ones you could not fix. Keep it plain, no AI tells."
+  },
+  {
+   "name": "proofread",
+   "skill": "proofread",
+   "prompt": "Proofread and return the final text, then the slips table and verdict:\n{revise}"
+  }
+ ]
+}

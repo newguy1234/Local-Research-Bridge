@@ -1,0 +1,21 @@
+{
+ "name": "experiment-designer",
+ "description": "Design an experiment with fixed decision rules, ablations and the statistics to judge it.",
+ "phases": [
+  {
+   "name": "plan",
+   "skill": "experiment-plan",
+   "prompt": "Experiment idea: {task}\nWrite the plan (read the relevant code/results with search_files / read_file first)."
+  },
+  {
+   "name": "ablations",
+   "skill": "ablation-design",
+   "prompt": "Plan:\n{plan}\nDesign the ablations."
+  },
+  {
+   "name": "stats",
+   "skill": "stats-check",
+   "prompt": "Plan:\n{plan}\nAblations:\n{ablations}\nSay how each comparison will be tested (unit, test, number of runs) and the exact adopt/reject rule."
+  }
+ ]
+}

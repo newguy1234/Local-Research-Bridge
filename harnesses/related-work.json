@@ -1,0 +1,21 @@
+{
+ "name": "related-work",
+ "description": "Build a related-work section: gather papers (library + online), draft by theme, check every citation.",
+ "phases": [
+  {
+   "name": "gather",
+   "skill": "atlas-literature-search",
+   "prompt": "Contribution / topic: {task}\nCollect candidate related papers: search_papers (3-6 queries) and atlas_search (2 queries). List the 10-20 best with ids and one line each."
+  },
+  {
+   "name": "draft",
+   "skill": "related-work",
+   "prompt": "Contribution / topic: {task}\nCandidates:\n{gather}\nRead the important ones (read_paper) and write the related-work section by theme, ending on the gap."
+  },
+  {
+   "name": "check",
+   "skill": "citation-check",
+   "prompt": "Check every citation in this section and return the corrected section plus the check table:\n{draft}"
+  }
+ ]
+}

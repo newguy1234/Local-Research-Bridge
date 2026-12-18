@@ -1,0 +1,1 @@
+Source: https://github.com/karimkhemkapital/Agents-problem-solving-skills- at commit e234ed7726c0df5da9806d96997f6ed6d00f16f3 (MIT). Installed 2026-12-18.
