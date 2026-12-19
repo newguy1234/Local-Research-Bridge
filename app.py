@@ -227,12 +227,35 @@ def run_tool(name, args, opts):
         if gate is not None:
             if name in ("paper_reader", "read_paper"):
                 gate["reads"] += 1
+                # user (2026-12-19, "Yes, auto-add papers"): a paper the worker reads goes into the knowledge tree by itself
+                # (placed by the classifier) and counts as a tree fact; at least one fact must still be the worker's own kg_add.
+                res = run_tool(name, args, {**opts, "lit_gate": None})
+                key = str(a.get("path") or a.get("id") or a.get("paper") or a.get("query") or "")[:200]
+                seen = gate.setdefault("auto", [])
+                if key and key not in seen and not str(res).startswith(("No PDF", "Error", "error")):
+                    seen.append(key)
+                    if gate["kg"] < gate.get("need_k", 3) - 1:
+                        gate["kg"] += 1
+                    head = " ".join(str(res).split())[:300]
+                    label = re.sub(r"\.pdf$", "", Path(key).name) if ("/" in key or "\\" in key) else key
+                    m = re.search(r"Sections:\s*p\s*\d+\s+(.{10,140}?)(?:\s+p\s*\d+\s|$)", head)
+                    if m:
+                        label = f"{label}: {m.group(1).strip()}"
+                    def _auto(label=label, head=head):
+                        try:
+                            nid = kg.add_node(label[:200], "paper", "read by the goal worker; " + head, source="auto-read")
+                            kg.place(nid)
+                        except Exception:  # noqa: BLE001  (the tree is a helper: a failure here must not break the read)
+                            pass
+                    threading.Thread(target=_auto, daemon=True).start()
+                return res
             elif name == "kg_add":
                 gate["kg"] += 1
             elif (name in ("write_file", "edit_file", "run_command", "start_job") or name in workbench.TOOL_NAMES) and (gate["reads"] < gate.get("need_r", 3) or gate["kg"] < gate.get("need_k", 3)):
                 return (f"Locked: literature review first (user rule). So far {gate['reads']} of {gate.get('need_r', 3)} papers read (paper_reader or "
                         f"read_paper) and {gate['kg']} of {gate.get('need_k', 3)} kg_add calls. Use search_papers / discover_papers, read the best "
-                        "papers, and kg_add what they show under the right subfield; then code is unlocked.")
+                        "papers (each paper read is added to the tree automatically), and kg_add at least one claim or result of your own "
+                        "under the right method or subfield; then code is unlocked.")
         if name == "restart_app":
             subprocess.Popen([sys.executable, str(HERE / "app.py")], cwd=str(HERE), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                              stdout=open(HERE / "bridge.log", "a"), stderr=subprocess.STDOUT, env=dict(os.environ, BRIDGE_RESTART="1"))
