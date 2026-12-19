@@ -256,6 +256,58 @@ def run_tool(name, args, opts):
                         f"read_paper) and {gate['kg']} of {gate.get('need_k', 3)} kg_add calls. Use search_papers / discover_papers, read the best "
                         "papers (each paper read is added to the tree automatically), and kg_add at least one claim or result of your own "
                         "under the right method or subfield; then code is unlocked.")
+        cg = opts.get("code_gate")
+        if cg is not None:
+            # From the literature on weak coding agents (2026-12-19): design before code (PaperCoder), lint every edit and
+            # reject invalid ones (SWE-agent), a smoke test before the full run (Agentless), and only the app runs the checks.
+            txt = " ".join(str(v) for v in a.values())
+            if name in ("run_command", "start_job", "python", "terminal") and any(s in txt for s in cg["checks"]):
+                return f"Refused: only the app runs the goal's checks ({', '.join(cg['checks'])}); they score held-out data. Use the CV (smoke_test, then the full CV) to choose."
+            if name == "method_card":
+                miss = [k for k in ("method", "papers", "steps", "hyperparams", "expected_cv") if not a.get(k)]
+                if miss or len(a.get("steps") or []) < 2:
+                    return f"Card incomplete: give {', '.join(miss) or 'at least 2 steps'}. A card is the design the code must follow."
+                goals.save_card(cg["gid"], a)
+                cg["card"] = True
+                return (f"Card saved and added to the knowledge tree. Now implement exactly this design in {cg['model_file']} "
+                        "(build_model() returns an object with fit/predict_proba/classes_), then call smoke_test.")
+            if name == "smoke_test":
+                if not cg["smoke_cmd"]:
+                    return "This goal has no smoke test set."
+                pr = subprocess.Popen(["powershell", "-NoProfile", "-Command", cg["smoke_cmd"]], cwd=guard.project_folder(opts.get("project")) or None, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                try:
+                    out, _ = pr.communicate(timeout=1200)
+                except subprocess.TimeoutExpired:
+                    subprocess.run(["taskkill", "/PID", str(pr.pid), "/T", "/F"], capture_output=True)
+                    out = "timed out after 20 min: make the model faster or move heavy work to the full run"
+                cg["smoke_ok"] = pr.returncode == 0 and "SMOKE PASS" in (out or "")
+                return ("SMOKE PASS: the full CV may run now (start_job for anything over a few minutes).\n" if cg["smoke_ok"] else "SMOKE FAIL: fix the model file and call smoke_test again.\n") + (out or "")[-3500:]
+            target = str(a.get("path") or "").replace("\\", "/")
+            if name in ("write_file", "edit_file") and target.endswith(cg["model_file"].replace("\\", "/").split("/")[-1]) and not cg["card"]:
+                return f"Locked: write a method_card first (the design: method, papers, steps in order, hyperparameters, expected CV), then change {cg['model_file']}."
+            if name in ("write_file", "edit_file") and target.endswith(".py"):
+                pth = Path(target)
+                if not pth.is_absolute():
+                    pth = Path(guard.project_folder(opts.get("project")) or ".") / pth
+                before = pth.read_text(encoding="utf-8", errors="replace") if pth.exists() else None
+                res = run_tool(name, args, {**opts, "code_gate": None})
+                if pth.exists() and str(res).startswith(("Wrote", "diff")) or (pth.exists() and before != pth.read_text(encoding="utf-8", errors="replace")):
+                    try:
+                        compile(pth.read_text(encoding="utf-8", errors="replace"), str(pth), "exec")
+                    except SyntaxError as e:
+                        if before is None:
+                            pth.unlink()
+                        else:
+                            pth.write_text(before, encoding="utf-8")
+                        return (f"Edit REJECTED and reverted: it leaves {pth.name} with a syntax error at line {e.lineno}: {e.msg}\n"
+                                f"{(e.text or '').rstrip()}\nFix the snippet and try again.")
+                    if target.endswith(cg["model_file"].replace("\\", "/").split("/")[-1]):
+                        cg["dirty"], cg["smoke_ok"] = True, False
+                        res = str(res) + "\nNext: call smoke_test."
+                return res
+            if name in ("start_job",) and cg["dirty"] and not cg["smoke_ok"]:
+                return "Refused: the model file changed and smoke_test has not passed since. Call smoke_test first."
         if name == "restart_app":
             subprocess.Popen([sys.executable, str(HERE / "app.py")], cwd=str(HERE), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                              stdout=open(HERE / "bridge.log", "a"), stderr=subprocess.STDOUT, env=dict(os.environ, BRIDGE_RESTART="1"))
@@ -292,9 +344,22 @@ def run_tool(name, args, opts):
                     return "Refused (unattended run): " + inst
                 if (inst or needs_ok(opts, "command", a["command"])) and not ask_approval(emit, "command", cwd + "> " + a["command"] + ("\n\n" + inst if inst else "")):
                     return "The user declined this command."
-                r = subprocess.run(["powershell", "-NoProfile", "-Command", workbench.ps_compat(a["command"])], cwd=cwd, capture_output=True, env=workbench.env_vars(env_dir),
-                                   text=True, encoding="utf-8", errors="replace", timeout=min(int(a.get("timeout_s") or 600), int(opts.get("cmd_cap_s") or 10**6)), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                return "exit code " + str(r.returncode) + "\n" + (r.stdout + r.stderr)[-6000:]
+                # subprocess.run(timeout=) kills only PowerShell on Windows: its child (python ...) kept running and held the pipes,
+                # so a 300 s command hung for 2 h (2026-12-19). Kill the whole process tree on timeout.
+                lim = min(int(a.get("timeout_s") or 600), int(opts.get("cmd_cap_s") or 10**6))
+                pr = subprocess.Popen(["powershell", "-NoProfile", "-Command", workbench.ps_compat(a["command"])], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      env=workbench.env_vars(env_dir), text=True, encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                try:
+                    out, _ = pr.communicate(timeout=lim)
+                except subprocess.TimeoutExpired:
+                    subprocess.run(["taskkill", "/PID", str(pr.pid), "/T", "/F"], capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    try:
+                        out, _ = pr.communicate(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        out = ""
+                    return (f"Timed out after {lim} s and was stopped (with everything it started). Output so far:\n{(out or '')[-4000:]}\n"
+                            "Long runs belong in start_job (it runs in the background and frees the GPU from the agent's model).")
+                return "exit code " + str(pr.returncode) + "\n" + (out or "")[-6000:]
             p = Path(a["path"])
             if not p.is_absolute() and proj:
                 p = Path(proj) / p  # relative paths are in the project, not in the app's folder
@@ -659,7 +724,7 @@ def lean_context(question, opts):
 
 
 def build_system(opts, sk, level):
-    system = SYSTEM + "\n\nSkills (load one with use_skill(name) when a task fits): " + ", ".join(sk)
+    system = (opts["role_system"] + "\n\n" if opts.get("role_system") else "") + SYSTEM + "\n\nSkills (load one with use_skill(name) when a task fits): " + ", ".join(sk)
     for name in opts.get("skills") or []:
         if name in sk:
             system += f"\n\nActive skill '{name}' (follow it):\n{sk[name]['body']}"

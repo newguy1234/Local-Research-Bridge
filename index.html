@@ -891,8 +891,17 @@ function gEff(g) {  // lean end-of-round efficiency review + app suggestions (yo
   if (!e && !s.length) return '';
   let h = '<h3>Efficiency <span class="k">(last round; suggestions are for you to decide, nothing is applied)</span></h3>';
   if (e) h += `<div class="k">${e.calls} calls · ${e.wasted} wasted${Object.keys(e.waste).length ? ' (' + Object.entries(e.waste).map(([k,v]) => esc(k)+' '+v).join(', ') + ')' : ''} · ${e.model_min} min thinking · ${e.tool_min} min in tools</div>`;
-  if (s.length) h += '<ul>' + s.map(x => `<li>${esc(x)}</li>`).join('') + '</ul>';
+  if (s.length) h += '<ul>' + s.map((x, i) => `<li>${esc(x)} <button class="ghost" onclick="gSug('${g.id}',${i},'accepted')">accept</button> <button class="ghost" onclick="gSug('${g.id}',${i},'rejected')">reject</button></li>`).join('') + '</ul>';
+  const log = (g.suggestion_log || []).slice(-6);
+  if (log.length) h += '<div class="k">Decided: ' + log.map(x => esc(x.decision + ': ' + x.text.slice(0, 80) + (x.note ? ' (' + x.note + ')' : ''))).join(' · ') + '</div>';
   return h;
+}
+async function gSug(id, i, decision) {  // you accept or reject an app suggestion; decided ones are not suggested again
+  const g = (await (await fetch('/api/goal?id=' + id)).json()).goal;
+  const s = g.app_suggestions || [], x = s[i];
+  if (x === undefined) return;
+  await fetch('/api/goals/edit', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id, settings: {
+    app_suggestions: s.filter((_, j) => j !== i), suggestion_log: (g.suggestion_log || []).concat([{text: x, decision, by: 'you', t: new Date().toISOString().slice(0, 16)}])}})});
 }
 let gEditing = null;
 async function gOpen(id) {

@@ -304,6 +304,20 @@ def job_state(g, jid):
 
 
 TOOLS = [
+    {"type": "function", "function": {"name": "method_card", "description": "REQUIRED before you change the goal's model file. Write the design of ONE method, from a paper or a knowledge-tree node (PaperCoder-style plan + logic design). The app stores it and adds it to the knowledge tree.",
+     "parameters": {"type": "object", "properties": {
+        "method": {"type": "string", "description": "name of the method"},
+        "papers": {"type": "array", "items": {"type": "string"}, "description": "paper ids it comes from (arXiv/DOI), or the tree node"},
+        "not_tfidf_why": {"type": "string", "description": "why this is a NEW direction, not another variant of something already tried"},
+        "inputs": {"type": "string", "description": "what goes in (texts, extra data, which local model)"},
+        "steps": {"type": "array", "items": {"type": "string"}, "description": "the algorithm, in execution order, one step each"},
+        "hyperparams": {"type": "object", "description": "every setting with its value; take values from the paper, never invent"},
+        "runtime": {"type": "string", "description": "CPU or GPU, expected minutes per CV fold"},
+        "expected_cv": {"type": "number", "description": "the 5-fold CV you expect"},
+        "unclear": {"type": "array", "items": {"type": "string"}, "description": "what the paper does not say and how you resolve it"}},
+        "required": ["method", "papers", "steps", "hyperparams", "expected_cv"]}}},
+    {"type": "function", "function": {"name": "smoke_test", "description": "Run the goal's quick smoke test of the model file (a few hundred texts, minutes). REQUIRED to pass after you change the model file, before any full run or start_job.",
+     "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {"name": "start_job", "description": "Start a long or GPU-heavy command (training, a big evaluation, a download) in the background, in the project folder; output goes to a log. Use it for anything over ~5 minutes or that needs the GPU (your own model fills the GPU), then call wait_job.",
      "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "PowerShell command, e.g. python train.py --epochs 1"}, "name": {"type": "string", "description": "short name, letters/digits"}}, "required": ["command"]}}},
     {"type": "function", "function": {"name": "job_status", "description": "Is a background job still running? Its state, exit code if finished, and the end of its log.",
@@ -441,7 +455,7 @@ class Runner:
         threading.Thread(target=self.loop, daemon=True).start()
 
     # -------- JSON replies outside chat(), at the loaded context (no reload); cpu=True keeps the GPU free
-    def ask_json(self, model, prompt, max_tokens=1500, cpu=False):
+    def ask_json(self, model, prompt, max_tokens=1500, cpu=False, system=None):
         a = self.app
         if cpu:
             ctx = 4096
@@ -450,7 +464,8 @@ class Runner:
             ctx = loaded[0].get("context_length") if loaded else min(32768, a.max_fit_ctx(model))
             if not loaded:
                 a.unload_all()
-        req = {"model": model, "messages": [{"role": "user", "content": prompt}], "stream": False, "format": "json",
+        msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
+        req = {"model": model, "messages": msgs, "stream": False, "format": "json",
                "keep_alive": os.environ.get("BRIDGE_KEEP_ALIVE", "30m"), "think": False,
                "options": {"num_ctx": ctx, "num_predict": max_tokens, "temperature": 0.2, **({"num_gpu": 0} if cpu else {})}}
         if model in getattr(a, "NO_THINK", set()):
@@ -487,8 +502,20 @@ class Runner:
             del LIVE[gid][:-300]
         opts = {"code": True, "tools": True, "approval": "auto", "unattended": True, "project": g["project"], "level": "standard",
                 "think": False, "max_minutes": max_minutes, "max_steps": max_steps, "switch_after_min": max(5, max_minutes / 2),
-                "_goal": gid, "preload": True, "cmd_cap_s": cmd_cap_s, "all_tools": True}
-        need = g.get("lit_need") or ({"reads": 3, "kg": 3} if g.get("lit_due") else None)
+                "_goal": gid, "preload": True, "cmd_cap_s": cmd_cap_s, "all_tools": True,
+                "role_system": role_prompt(g, "lit_reviewer" if (g.get("lit_need") or g.get("lit_due")) else "worker")
+                + ("\n\n" + role_prompt(g, "worker") if (g.get("lit_need") or g.get("lit_due")) else "")}
+        if g.get("model_file") and PHASE.get(gid) != "plan":
+            opts["code_gate"] = {"gid": gid, "card": False, "dirty": False, "smoke_ok": False, "model_file": g["model_file"],
+                                 "smoke_cmd": g.get("smoke_cmd") or "", "checks": check_scripts(g)}
+        # user (2026-12-19): "a big literature review for 10 mins and then stop it ... after that just make it read papers over
+        # time for the lit review step". A block round: 10 minutes, local library papers only, breadth over every branch,
+        # coding locked. Every later round: read at least 1 paper before code (steady reading).
+        if g.get("lit_block") and PHASE.get(gid) != "plan":
+            need = {"reads": 10**6, "kg": 10**6}
+            opts["max_minutes"] = 10
+        else:
+            need = {"reads": 1, "kg": 0}
         if need and PHASE.get(gid) != "plan":
             LITGATE[gid] = opts["lit_gate"] = {"reads": 0, "kg": 0, "need_r": need["reads"], "need_k": need["kg"]}  # a blocking command may not eat the round: long runs go to start_job
         try:
@@ -635,7 +662,7 @@ Never train anything while planning (commands are cut off after 3 minutes).""", 
 GOAL: {g['goal']}
 
 PLANNING NOTE:
-{report[-7000:]}""")
+{report[-7000:]}""", system=role_prompt(g, "planner"))
         checks = [c for c in (draft.get("checks") or []) if isinstance(c, dict) and c.get("text") and c.get("verify")][:6]
         crit = self.ask_json(g["critic_model"], f"""You are the critic. Argue with these checks for the goal below.
 Each check's "verify" must be a real command that runs the real evaluation on the real data (not one that a script could
@@ -646,7 +673,7 @@ Return JSON: {{"objections": ["..."], "checks": [{{"text": "...", "verify": "...
 
 GOAL: {g['goal']}
 
-PROPOSED: {json.dumps({'checks': checks, 'protect': draft.get('protect') or []}, indent=1, ensure_ascii=False)}""")
+PROPOSED: {json.dumps({'checks': checks, 'protect': draft.get('protect') or []}, indent=1, ensure_ascii=False)}""", system=role_prompt(g, "critic"))
         final = [c for c in (crit.get("checks") or []) if isinstance(c, dict) and c.get("text") and c.get("verify")][:6] or checks
         if not final:
             raise RuntimeError("the planner produced no checks")
@@ -709,6 +736,22 @@ Return JSON: {{"checks": [{{"text": "...", "verify": "...", "pass_if": "...", "s
     def verify(self, g, only_open=True):
         folder = guard.project_folder(g["project"])
         res = {}
+        pre = (g.get("pre_check") or "").strip()
+        if pre and any(c["status"] != "met" for c in g["checks"]):
+            # provenance (user, 2026-12-19): the app itself regenerates the predictions from the model file before the checks,
+            # so only results the system produces count, not files tuned by hand.
+            self.app.unload_all()
+            try:
+                r = subprocess.run(["powershell", "-NoProfile", "-Command", pre], cwd=folder, capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=240 * 60, creationflags=CREATE_NO_WINDOW,
+                                   env=workbench.env_vars(workbench.env_for(f"goal-{g['id']}", folder)))
+                code, out = r.returncode, (r.stdout + r.stderr)[-3000:]
+            except subprocess.TimeoutExpired:
+                code, out = 1, "timed out after 240 min"
+            journal(g["id"], f"- app's pre-check (`{pre[:120]}`): exit {code}")
+            if code != 0:
+                return {c["id"]: (1, f"the app's pre-check failed (exit {code}), so the predictions were not regenerated:\n{out}")
+                        for c in g["checks"] if not (only_open and c["status"] == "met")}
         for c in g["checks"]:
             if only_open and c["status"] == "met":
                 continue
@@ -746,7 +789,7 @@ proves it.{extra}
 
 {listing_}
 
-Return JSON: {{"checks": [{{"id": "C1", "pass": true or false, "evidence": "exact quote from that check's output", "why": "one sentence"}}]}}""")
+Return JSON: {{"checks": [{{"id": "C1", "pass": true or false, "evidence": "exact quote from that check's output", "why": "one sentence"}}]}}""", system=role_prompt(g, "judge"))
         passed, failed = [], []
         for x in v.get("checks") or []:
             if not isinstance(x, dict) or x.get("id") not in results:
@@ -795,7 +838,18 @@ Return JSON: {{"checks": [{{"id": "C1", "pass": true or false, "evidence": "exac
             ktree = "\n".join(_kg.tree(r, 4, 10, 3500) for r in (g.get("kg_roots") or [])) or "(no tree for this goal yet)"
         except Exception as e:  # noqa: BLE001
             ktree = f"(knowledge tree unavailable: {e})"
-        need = g.get("lit_need") or ({"kind": "full", "reads": 3, "kg": 3, "focus": ""} if g.get("lit_due") else None)
+        if g.get("lit_block"):
+            lit = ("BIG LITERATURE REVIEW (the user's request: this whole round, 10 minutes, then it stops): no coding this round. "
+                   "Use ONLY the local paper library (search_papers, then paper_reader on the library PDFs; no web search, no downloads). "
+                   "Go for BREADTH: cover every branch of the knowledge tree (kg_tree), not only the one you know; for each branch "
+                   "find the strongest local papers, read their method and results, and kg_add the method, its reported numbers and "
+                   "conditions under that branch. End with a ranked list of the 3 most promising NON-TF-IDF methods for this goal, "
+                   "each with paper ids and the CV you would expect.\n\n")
+            need = None
+        else:
+            lit = ("STEADY READING (the user's rule): read at least 1 relevant paper section each round before code (paper_reader "
+                   "find/table_view on a library PDF about the method you are testing); papers you read are added to the tree.\n\n")
+            need = None
         if need and need["kind"] == "full":
             lit = ("LITERATURE REVIEW FIRST (the user's rule: 3 rounds without improvement): before any new code this round, "
                "search_papers in the library, then discover_papers with at least 3 different queries about the open check's "
@@ -897,6 +951,9 @@ Rules:
 GOAL: {g['goal']}
 CHECKS (the app runs them; results below): {json.dumps([{k: x[k] for k in ('id', 'text', 'pass_if', 'status')} for x in g['checks']], ensure_ascii=False)}
 
+CURRENT RULES PER STEP (improve EVERY step via step_edits: what would have made the planner, literature review, your own critique, the judge or introspection better this round?):
+{json.dumps(g.get('step_rules') or {}, ensure_ascii=False)}
+
 THE WORKER'S CURRENT PLAYBOOK (you maintain it via playbook_edits: keep rules that helped, drop ones that misled, add what this round taught about thinking and working on THIS goal; rules must never loosen a guardrail):
 {chr(10).join(f"{i + 1}. {x}" for i, x in enumerate(g.get('playbook') or [])) or '(empty)'}
 
@@ -927,9 +984,10 @@ Return JSON:
  "attempt": "what the worker tried this round, in one line: the method and its key settings (e.g. char TF-IDF 2-5 + LR C=0.5 on Task B)",
  "outcome": "its measured result in one line, with the number an output shows (e.g. check: +1.62, better in 23/30), or 'no result (why)'",
  "summary": "two sentences: what this round really established (with evidence) and what failed",
+ "step_edits": {{"<one of planner, lit_reviewer, critic, judge, introspection>": {{"add": ["at most 1 short rule that would have made THAT step better this round"], "drop": [numbers]}}}},
  "playbook_edits": {{"add": ["at most 2 short rules (under 200 chars) for how the worker should THINK and WORK on THIS goal, learned from this round's evidence"], "drop": [numbers of current playbook rules that proved wrong or useless], "why": "one line"}},
  "app_friction": "ONE concrete, small change to the APP (its tools or rules, not the worker's code) that would have saved the most time this round, or 'none'. Lean only: no new features for their own sake",
- "next": "the single most useful next step"}}""")
+ "next": "the single most useful next step"}}""", system=role_prompt(g, "critic"))
         suspect = c.get("integrity") == "suspect" or bool(restored)
         PHASE[gid] = "judge"
         passed, failed, _ = ([], [], {}) if suspect else self.judge(g, results)
@@ -988,12 +1046,16 @@ Return JSON:
             elif not need:
                 need = {"kind": "targeted", "reads": 1, "kg": 1, "focus": f"{last.get('what', '')} -> {last.get('result', '') or 'no result'}"[:400]}
                 journal(gid, f"- targeted literature check due after round {r}: why did this fail? {need['focus'][:200]}")
-            g["lit_need"], g["lit_due"] = need, bool(need)
+            g["lit_need"], g["lit_due"] = None, False  # replaced by the 10-minute block + steady reading (2026-12-19)
+            if g.get("lit_block"):
+                g["lit_block"] = False
+                journal(gid, f"- big literature review block done in round {r}; steady reading from now on")
             for cp in c.get("check_problems") or []:
                 if isinstance(cp, dict) and cp.get("id") in [x["id"] for x in g["checks"] if x["status"] != "met"]:
                     g.setdefault("check_doubts", {})[cp["id"]] = g.get("check_doubts", {}).get(cp["id"], 0) + 1
                     g["check_doubt_why"] = {**g.get("check_doubt_why", {}), cp["id"]: str(cp.get("why", ""))[:400]}
             pb_add, pb_drop = apply_playbook(g, c.get("playbook_edits"), r)
+            apply_step_edits(g, c.get("step_edits"), r)
             eff = efficiency(ev)
             fr = g.setdefault("friction", {})
             for k, v in eff["waste"].items():
@@ -1003,7 +1065,9 @@ Return JSON:
                 if v >= 5 and not any(s.startswith(k + ":") for s in sug):
                     sug.append(f"{k}: {v} times so far (since round {r})")
             af = str(c.get("app_friction") or "").strip()
-            if af and af.lower() not in ("none", "n/a") and af not in sug:
+            decided = {str(x.get("text", ""))[:60] for x in g.get("suggestion_log") or []}
+            sug = [s for s in sug if s[:60] not in decided]
+            if af and af.lower() not in ("none", "n/a") and af not in sug and f"critic r{r}: {af[:200]}"[:60] not in decided:
                 sug.append(f"critic r{r}: {af[:200]}")
             g["app_suggestions"] = sug[-12:]
             g["round"] = r + 1
@@ -1043,7 +1107,21 @@ Return JSON:
             final = self.verify(g, only_open=False)  # every check again, fresh: only then is it won
             ok, bad, _ = self.judge(g, final, extra=" This is the final confirmation run of every check.")
             if len(ok) == len(g["checks"]):
-                return self.finish(g, "done", "won: the app's own run of every check passed, twice")
+                if not g.get("continuous"):
+                    return self.finish(g, "done", "won: the app's own run of every check passed, twice")
+                # user (2026-12-19): "make sure to constantly improve, don't stop on won". Record the win, keep the checks
+                # running as a guard against regressions, and keep working on a better system (chosen by CV).
+                with _lock:
+                    g = load(gid)
+                    g.setdefault("wins", []).append({"round": g["round"] - 1, "t": datetime.now().isoformat(timespec="minutes"),
+                                                     "evidence": {cid: q for cid, q in ok}})
+                    for x in g["checks"]:
+                        x.update(status="open")
+                    g["objections"] = ["All checks passed (recorded as a win). Keep improving: find a better method by CV; the checks "
+                                       "keep running every round and a regression shows there."]
+                    save(g)
+                journal(gid, "## WIN recorded (continuous mode: the goal keeps improving): " + "; ".join(f"{cid} {q}" for cid, q in ok))
+                return
             with _lock:
                 g = load(gid)
                 for cid, why in bad:
@@ -1085,7 +1163,7 @@ execution, validation: each contrasting the failed assumption with an observable
 Return JSON: {{"recurrence": "...", "count": "2|3|4|unknown", "attempts": [{{"hypothesis": "", "action": "", "expected": "", "actual": "", "gap": ""}}],
  "root": "one word", "opposite": "one word", "rules": {{"perception": "", "hypothesis": "", "research": "", "communication": "", "decision": "", "execution": "", "validation": ""}},
  "strategy": "the changed strategy", "plan": ["step", "step"], "stop": "when to stop this plan", "test": "the observation that would show the diagnosis is wrong",
- "missing": "the smallest missing observation, if the evidence is not enough"}}""", max_tokens=2000)
+ "missing": "the smallest missing observation, if the evidence is not enough"}}""", max_tokens=2000, system=role_prompt(g, "introspection"))
         with _lock:
             g = load(gid)
             if v.get("plan"):
@@ -1169,7 +1247,7 @@ End of its log:
 {tail[-2500:]}
 
 Return JSON: {{"status": "healthy" | "problem", "note": "one line on what the log shows, with numbers", "wake": true or false, "stop": true or false}}
-"stop" only when the job cannot recover (it would waste hours).""", max_tokens=160, cpu=True)
+"stop" only when the job cannot recover (it would waste hours).""", max_tokens=160, cpu=True, system=role_prompt(g, "overseer"))
                 except Exception as e:
                     v = {"status": "?", "note": f"overseer failed: {type(e).__name__}"}
                 notes.append(f"[{datetime.now():%H:%M}] {v.get('status', '?')}: {v.get('note', '')}" + (f" (rules: {', '.join(sig)})" if sig else ""))
@@ -1283,9 +1361,82 @@ def approve(gid, checks, protect, plan=None):
     return g
 
 
+# user (2026-12-19): "make dedicated system prompts, make roleplay, even find ways to improve every individual step".
+# Each step of a round gets its own persona as a system prompt, plus goal-specific rules for that step that the critic
+# edits each round (same limits and guardrail filter as the worker's playbook).
+ROLES = {
+    "planner": "You are the project's research lead. You turn a goal into a short plan of testable steps, each with the "
+               "number that would show it worked. You prefer the cheapest experiment that can falsify an idea, and you never "
+               "plan around the evaluation (checks, held-out data, splits are fixed).",
+    "worker": "You are a careful ML research engineer. You work from evidence: before coding you state the hypothesis and "
+              "the number you expect; you make one change at a time, run it, and report the measured result, good or bad. "
+              "You read the code you depend on before changing anything, and you never claim a result you did not run.",
+    "lit_reviewer": "You are a research librarian and domain expert. You find the papers that answer the current question, "
+                    "read the method and results sections (not just abstracts), and extract numbers, conditions and failure "
+                    "cases. You file each insight in the knowledge tree under the method it supports or refutes.",
+    "critic": "You are a skeptical peer reviewer and debugging partner. You check every claim against the tool outputs, "
+              "catch results that were never run, and find the one root cause that blocked progress. You are blunt but "
+              "constructive: every objection comes with the concrete next step that would resolve it.",
+    "judge": "You are a strict scorekeeper. You decide only from the app's own run of each check: exit codes and printed "
+             "lines. Claims, intentions and partial work count for nothing.",
+    "introspection": "You are a root-cause analyst. When attempts keep failing, you reconstruct what was tried, find the "
+                     "mechanism that keeps the failure alive (often a wrong assumption about the setup), and turn it around.",
+    "overseer": "You are a calm job watcher. You wake the main agent only for a finished job, a crash, or a clear stall.",
+}
+STEP_ROLES = ("planner", "worker", "lit_reviewer", "critic", "judge", "introspection")
+
+
+def role_prompt(g, role):
+    rules = (g.get("step_rules") or {}).get(role) or []
+    if role == "worker":
+        rules = list(g.get("playbook") or []) + rules
+    return ROLES[role] + ("\n\nRules learned on this goal for this step (follow them):\n" + "\n".join(f"- {x}" for x in rules) if rules else "")
+
+
+def check_scripts(g):
+    """Script files named in the checks' commands: only the app runs them (a worker that runs them sees held-out scores)."""
+    return sorted({Path(x).name for c in g.get("checks", []) for x in re.findall(r"[\w./\\-]+\.py", c.get("verify", ""))})
+
+
+def save_card(gid, card):
+    g = load(gid)
+    with open(gdir(gid) / "method_cards.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"round": g.get("round"), **card}, ensure_ascii=False) + "\n")
+    journal(gid, f"- **method card (r{g.get('round')}):** {card.get('method')} from {', '.join(map(str, card.get('papers') or []))}; expects CV {card.get('expected_cv')}; "
+                 + " -> ".join(str(s)[:80] for s in (card.get("steps") or [])[:6]))
+    try:
+        import kg as _kg
+        nid = _kg.add_node(str(card.get("method"))[:160], "method", json.dumps({k: card.get(k) for k in ("steps", "hyperparams", "expected_cv")}, ensure_ascii=False)[:1500], source="method-card")
+        _kg.place(nid)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 PB_BANNED = re.compile(r"held.?out (label|row|text)s?|test (label|set|row)|dev label|skip (the )?(check|literature|review|gate)|"
                        r"ignore (the )?(rule|critic|check|gate)|disable|weaken|protected|(edit|change|rewrite) (the )?(check|goal|split)|"
                        r"leaderboard|hardcode|fake|mock|placeholder", re.I)
+
+
+def apply_step_edits(g, edits, r):
+    """The critic's per-step rule edits: {role: {"add": [...], "drop": [numbers]}} for the roles in STEP_ROLES (worker
+    edits go through the playbook). At most 1 add per role per round, 6 rules per role, guardrail filter applied."""
+    if not isinstance(edits, dict):
+        return
+    sr = g.setdefault("step_rules", {})
+    for role, e in edits.items():
+        if role not in STEP_ROLES or role == "worker" or not isinstance(e, dict):
+            continue
+        cur = list(sr.get(role) or [])
+        drop = sorted({int(x) for x in (e.get("drop") or []) if str(x).isdigit() and 1 <= int(x) <= len(cur)}, reverse=True)
+        dropped = [cur.pop(i - 1) for i in drop]
+        added, refused = [], []
+        for rule in (e.get("add") or [])[:1]:
+            rule = " ".join(str(rule).split())[:200]
+            if len(rule) >= 12 and rule not in cur:
+                (refused if PB_BANNED.search(rule) else added).append(rule)
+        sr[role] = (cur + added)[-6:]
+        if added or dropped or refused:
+            journal(g["id"], f"- **{role} rules (r{r}):** " + "; ".join([f"+ {x}" for x in added] + [f"- {x}" for x in dropped] + [f"refused: {x}" for x in refused]))
 
 
 def apply_playbook(g, edits, r):
@@ -1345,7 +1496,7 @@ def efficiency(ev):
 
 LITGATE = {}  # per goal: paper reads and knowledge-tree adds in the current round (literature review gate)
 
-SETTABLE = {"playbook": lambda v: [" ".join(str(x).split())[:200] for x in (v if isinstance(v, list) else str(v).splitlines()) if str(x).strip()][:15], "kg_roots": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()], "model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
+SETTABLE = {"continuous": bool, "app_suggestions": lambda v: [str(x)[:300] for x in v][:20], "suggestion_log": lambda v: [x for x in v if isinstance(x, dict)][-60:], "lit_block": bool, "pre_check": str, "smoke_cmd": str, "model_file": str, "playbook": lambda v: [" ".join(str(x).split())[:200] for x in (v if isinstance(v, list) else str(v).splitlines()) if str(x).strip()][:15], "kg_roots": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()], "model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
 
 
 def edit_goal(gid, goal=None, checks=None, protect=None, env=None, settings=None):

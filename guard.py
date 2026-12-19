@@ -125,6 +125,9 @@ def command_ok(cmd):
 
 def names_outside(cmd, project=None):
     """True if the command names an absolute path outside the writable roots (then it is always asked)."""
+    # an unquoted root with spaces was cut at its first space and refused: replace every writable root in the text first
+    for r in sorted(map(str, write_roots(project)), key=len, reverse=True):
+        cmd = re.sub(re.escape(r.rstrip("\\")), "ROOT", cmd, flags=re.I)
     for m in re.findall(r"[a-zA-Z]:\\[^\s'\";|]+", cmd):
         if not any(_under(m, r) for r in write_roots(project)):
             return True
