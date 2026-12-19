@@ -229,9 +229,9 @@ def run_tool(name, args, opts):
                 gate["reads"] += 1
             elif name == "kg_add":
                 gate["kg"] += 1
-            elif (name in ("write_file", "edit_file", "run_command", "start_job") or name in workbench.TOOL_NAMES) and (gate["reads"] < 3 or gate["kg"] < 3):
-                return (f"Locked: literature review first (user rule). So far {gate['reads']} of 3 papers read (paper_reader or "
-                        f"read_paper) and {gate['kg']} of 3 kg_add calls. Use search_papers / discover_papers, read the best "
+            elif (name in ("write_file", "edit_file", "run_command", "start_job") or name in workbench.TOOL_NAMES) and (gate["reads"] < gate.get("need_r", 3) or gate["kg"] < gate.get("need_k", 3)):
+                return (f"Locked: literature review first (user rule). So far {gate['reads']} of {gate.get('need_r', 3)} papers read (paper_reader or "
+                        f"read_paper) and {gate['kg']} of {gate.get('need_k', 3)} kg_add calls. Use search_papers / discover_papers, read the best "
                         "papers, and kg_add what they show under the right subfield; then code is unlocked.")
         if name == "restart_app":
             subprocess.Popen([sys.executable, str(HERE / "app.py")], cwd=str(HERE), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

@@ -886,6 +886,14 @@ function gTree(g) {
   const n = v => rows.filter(r => r.verdict === v).length;
   return `<h3>Wins and losses <span class="k">${n('win')} won · ${n('partial')} partial · ${n('loss')} lost · ${n('suspect')} suspect · each branch is a new strategy or worker</span></h3>` + s + '</svg>';
 }
+function gEff(g) {  // lean end-of-round efficiency review + app suggestions (you decide what gets built)
+  const e = ((g.history||[]).slice(-1)[0]||{}).eff, s = g.app_suggestions || [];
+  if (!e && !s.length) return '';
+  let h = '<h3>Efficiency <span class="k">(last round; suggestions are for you to decide, nothing is applied)</span></h3>';
+  if (e) h += `<div class="k">${e.calls} calls · ${e.wasted} wasted${Object.keys(e.waste).length ? ' (' + Object.entries(e.waste).map(([k,v]) => esc(k)+' '+v).join(', ') + ')' : ''} · ${e.model_min} min thinking · ${e.tool_min} min in tools</div>`;
+  if (s.length) h += '<ul>' + s.map(x => `<li>${esc(x)}</li>`).join('') + '</ul>';
+  return h;
+}
 let gEditing = null;
 async function gOpen(id) {
   gCur = id; clearTimeout(gTimer);
@@ -897,7 +905,7 @@ async function gOpen(id) {
   gEditing = g.status === 'awaiting_approval' ? id : null;
   const active = ['planning','running','waiting_job','queued'].includes(g.status);
   let h = `<h3>${esc(g.status)} · round ${g.round} · worker ${esc(g.model)} · critic ${esc(g.critic_model)} · overseer ${esc(g.overseer_model||'rules only')}${g.deadline?' · until '+esc(g.deadline.replace('T',' ')):' · no time limit'}</h3>
-    <div class="k" style="margin-bottom:4px">${esc(g.goal)}</div>` + gGraph(d.node) + gRounds(g.history) + gTree(g) +
+    <div class="k" style="margin-bottom:4px">${esc(g.goal)}</div>` + gGraph(d.node) + gRounds(g.history) + gTree(g) + gEff(g) +
     `<div class="row">${active?`<button class="b" onclick="gCtl('pause')">Pause</button> <button class="b" onclick="gCtl('stop')">Stop</button>`:`<button class="b" onclick="gCtl('resume')">Resume</button>`}
      <input id="gSay" type="text" placeholder="instruction for the worker (read at its next step)" style="flex:1"><button class="b" onclick="gSay()">Send</button>
      <button class="b" onclick="gEditOpen()">Edit</button> <button class="b" onclick="gDelete()">Delete</button></div>

@@ -483,13 +483,14 @@ class Runner:
             elif ev.get("type") not in ("done", "stats", "reset_answer"):
                 LIVE[gid].append(dict(ev))
             if ev.get("type") in ("tool_call", "tool_result", "info", "error"):
-                ev_log.append(ev)
+                ev_log.append({**ev, "_t": time.time()})
             del LIVE[gid][:-300]
         opts = {"code": True, "tools": True, "approval": "auto", "unattended": True, "project": g["project"], "level": "standard",
                 "think": False, "max_minutes": max_minutes, "max_steps": max_steps, "switch_after_min": max(5, max_minutes / 2),
                 "_goal": gid, "preload": True, "cmd_cap_s": cmd_cap_s, "all_tools": True}
-        if g.get("lit_due") and PHASE.get(gid) != "plan":
-            LITGATE[gid] = opts["lit_gate"] = {"reads": 0, "kg": 0}  # a blocking command may not eat the round: long runs go to start_job
+        need = g.get("lit_need") or ({"reads": 3, "kg": 3} if g.get("lit_due") else None)
+        if need and PHASE.get(gid) != "plan":
+            LITGATE[gid] = opts["lit_gate"] = {"reads": 0, "kg": 0, "need_r": need["reads"], "need_k": need["kg"]}  # a blocking command may not eat the round: long runs go to start_job
         try:
             out = self.app.chat({"model": model or g["model"], "chat_id": f"goal-{gid}", "messages": [{"role": "user", "content": prompt}], "options": opts}, emit)
         finally:  # nothing the round started in its terminal or Python session outlives it (long runs belong in start_job)
@@ -788,18 +789,30 @@ Return JSON: {{"checks": [{{"id": "C1", "pass": true or false, "evidence": "exac
         checks = "\n".join(f"- [{'PASSES' if c['status'] == 'met' else 'open'}] {c['id']}: {c['text']} — the app runs `{c['verify']}`; passes if {c['pass_if']}" for c in g["checks"])
         tried = "\n".join(f"- r{x['r']} [{x['verdict'].upper()}] {x['what']}" + (f" -> {x['result']}" if x.get("result") else "")
                            for x in g.get("tried", [])[-40:]) or "(nothing yet)"
+        playbook = "\n".join(f"{i + 1}. {x}" for i, x in enumerate(g.get("playbook") or [])) or "(empty: the critic starts it)"
         try:
             import kg as _kg
             ktree = "\n".join(_kg.tree(r, 4, 10, 3500) for r in (g.get("kg_roots") or [])) or "(no tree for this goal yet)"
         except Exception as e:  # noqa: BLE001
             ktree = f"(knowledge tree unavailable: {e})"
-        lit = ("LITERATURE REVIEW FIRST (the user's rule: 3 rounds without improvement): before any new code this round, "
+        need = g.get("lit_need") or ({"kind": "full", "reads": 3, "kg": 3, "focus": ""} if g.get("lit_due") else None)
+        if need and need["kind"] == "full":
+            lit = ("LITERATURE REVIEW FIRST (the user's rule: 3 rounds without improvement): before any new code this round, "
                "search_papers in the library, then discover_papers with at least 3 different queries about the open check's "
                "problem, fetch_pdf and paper_reader on the 2-4 most relevant papers (method and results), library_add each one, "
                "and list in your report the ideas you take from them with paper ids. For every paper: kg_add a paper node and its "
                "methods and claims (with the numbers it reports) under the right subfield (parent=...), adding a subfield if none "
                "fits. Coding tools stay locked until you have read 3 papers (paper_reader/read_paper) and made 3 kg_add calls. "
-               "Then pick the most promising untried branch of the tree and try it.\n\n") if g.get("lit_due") else ""
+               "Then pick the most promising untried branch of the tree and try it.\n\n")
+        elif need:
+            lit = (f"LITERATURE CHECK ON THE LAST FAILURE (the user's rule: go back to the literature whenever an attempt fails). "
+               f"It was: {need.get('focus', '')}\nBefore new code: find out WHY that failed and what works instead. Look in the "
+               "knowledge tree first (kg_tree, kg_query on the method), then search_papers / discover_papers with a query about "
+               "the failure, and read the relevant section of at least 1 paper (paper_reader find/table_view). Then kg_add what you "
+               "learned: a claim under the method that failed (with the paper id and its number), or a better method. Coding "
+               "tools stay locked until 1 paper is read and 1 kg_add is made. Base the next attempt on what you found and say so.\n\n")
+        else:
+            lit = ""
         brief = f"""You are the WORKER in a long autonomous project, round {r}. A skeptical critic sees your tool outputs and code
 changes, and the APP runs the checks itself; only that counts.
 
@@ -816,6 +829,9 @@ CRITIC'S OBJECTIONS FROM THE LAST ROUND (answer each: fix it, or show output pro
 {chr(10).join('- ' + o for o in g['objections']) or '(none)'}
 {('NEW INSTRUCTIONS FROM THE USER (these come first):' + chr(10) + chr(10).join('- ' + x for x in inbox)) if inbox else ''}
 {('RESULT OF THE JOB YOU WAITED FOR:' + chr(10) + job_result) if job_result else ''}
+
+PLAYBOOK FOR THIS GOAL (evolving: the critic edits it each round from what worked and what failed; follow it):
+{playbook}
 
 KNOWLEDGE TREE (field > subfield > method/claim/paper > our measured results; kg_tree to see more, kg_add with parent= to grow it):
 {ktree}
@@ -881,6 +897,9 @@ Rules:
 GOAL: {g['goal']}
 CHECKS (the app runs them; results below): {json.dumps([{k: x[k] for k in ('id', 'text', 'pass_if', 'status')} for x in g['checks']], ensure_ascii=False)}
 
+THE WORKER'S CURRENT PLAYBOOK (you maintain it via playbook_edits: keep rules that helped, drop ones that misled, add what this round taught about thinking and working on THIS goal; rules must never loosen a guardrail):
+{chr(10).join(f"{i + 1}. {x}" for i, x in enumerate(g.get('playbook') or [])) or '(empty)'}
+
 WORKER'S REPORT:
 {report[-4000:]}
 {note}
@@ -908,6 +927,8 @@ Return JSON:
  "attempt": "what the worker tried this round, in one line: the method and its key settings (e.g. char TF-IDF 2-5 + LR C=0.5 on Task B)",
  "outcome": "its measured result in one line, with the number an output shows (e.g. check: +1.62, better in 23/30), or 'no result (why)'",
  "summary": "two sentences: what this round really established (with evidence) and what failed",
+ "playbook_edits": {{"add": ["at most 2 short rules (under 200 chars) for how the worker should THINK and WORK on THIS goal, learned from this round's evidence"], "drop": [numbers of current playbook rules that proved wrong or useless], "why": "one line"}},
+ "app_friction": "ONE concrete, small change to the APP (its tools or rules, not the worker's code) that would have saved the most time this round, or 'none'. Lean only: no new features for their own sake",
  "next": "the single most useful next step"}}""")
         suspect = c.get("integrity") == "suspect" or bool(restored)
         PHASE[gid] = "judge"
@@ -939,28 +960,55 @@ Return JSON:
             g["no_progress"] = 0 if progress != "none" else g["no_progress"] + 1
             # user rule (2026-12-18): "if no improvement over 3 rounds do literature review again". Improvement = a check
             # newly passes or the critic rates the round "good" ("some" does not count).
+            # user (2026-12-18): "it needs to do this literature review thing iteratively, it should go back to it when stuff
+            # fails". Every failed attempt -> the next round starts with a TARGETED review of that failure (1 paper, 1 tree
+            # fact); 3 failures in a row -> a FULL review (3 papers, 3 facts). Coding stays locked until the review is done.
             gate = LITGATE.pop(gid, None) or {"reads": 0, "kg": 0}
-            reads = gate["reads"]
-            if g.get("lit_due") and gate["reads"] >= 3 and gate["kg"] >= 3:
-                g["lit_due"] = False
-                journal(gid, f"- literature review done in round {r} ({reads} paper reads/saves)")
-            g["no_improve"] = 0 if (passed or progress == "good") else g.get("no_improve", 0) + 1
-            if g["no_improve"] >= 3 and not g.get("lit_due"):
-                g["lit_due"], g["no_improve"] = True, 0
-                journal(gid, f"## Literature review due (3 rounds without improvement, after round {r})")
+            need = g.get("lit_need") or ({"kind": "full", "reads": 3, "kg": 3} if g.get("lit_due") else None)
+            if need and gate["reads"] >= need["reads"] and gate["kg"] >= need["kg"]:
+                journal(gid, f"- {need['kind']} literature review done in round {r} ({gate['reads']} papers read, {gate['kg']} tree facts)")
+                need = None
+            improved = bool(passed) or progress == "good"
+            g["no_improve"] = 0 if improved else g.get("no_improve", 0) + 1
+            last = (g.get("tried") or [{}])[-1]
+            if improved:
+                need = None
+            elif g["no_improve"] >= 3:
+                need, g["no_improve"] = {"kind": "full", "reads": 3, "kg": 3, "focus": last.get("what", "")}, 0
+                journal(gid, f"## Full literature review due (3 rounds without improvement, after round {r})")
+            elif not need:
+                need = {"kind": "targeted", "reads": 1, "kg": 1, "focus": f"{last.get('what', '')} -> {last.get('result', '') or 'no result'}"[:400]}
+                journal(gid, f"- targeted literature check due after round {r}: why did this fail? {need['focus'][:200]}")
+            g["lit_need"], g["lit_due"] = need, bool(need)
             for cp in c.get("check_problems") or []:
                 if isinstance(cp, dict) and cp.get("id") in [x["id"] for x in g["checks"] if x["status"] != "met"]:
                     g.setdefault("check_doubts", {})[cp["id"]] = g.get("check_doubts", {}).get(cp["id"], 0) + 1
                     g["check_doubt_why"] = {**g.get("check_doubt_why", {}), cp["id"]: str(cp.get("why", ""))[:400]}
+            pb_add, pb_drop = apply_playbook(g, c.get("playbook_edits"), r)
+            eff = efficiency(ev)
+            fr = g.setdefault("friction", {})
+            for k, v in eff["waste"].items():
+                fr[k] = fr.get(k, 0) + v
+            sug = g.setdefault("app_suggestions", [])
+            for k, v in fr.items():  # a waste type seen 5+ times across rounds is worth an app fix
+                if v >= 5 and not any(s.startswith(k + ":") for s in sug):
+                    sug.append(f"{k}: {v} times so far (since round {r})")
+            af = str(c.get("app_friction") or "").strip()
+            if af and af.lower() not in ("none", "n/a") and af not in sug:
+                sug.append(f"critic r{r}: {af[:200]}")
+            g["app_suggestions"] = sug[-12:]
             g["round"] = r + 1
             g["last_round"] = {"round": r, "report": report[-3000:], "critic": c, "passed": passed, "failed": failed, "flags": flags,
                                "restored": restored, "new_locked": new_locked, "calls": sum(e["type"] == "tool_call" for e in ev)}
             g["history"] = (g.get("history", []) + [{"round": r, "t": datetime.now().isoformat(timespec="minutes"), "model": g["model"],
                                                      "progress": progress, "suspect": suspect, "passed": [x for x, _ in passed],
                                                      "calls": sum(e["type"] == "tool_call" for e in ev),
-                                                     "job": "waited for job" in report}])[-300:]
+                                                     "job": "waited for job" in report, "eff": eff}])[-300:]
             save(g)
+        e_ = efficiency(ev)
         journal(gid, f"## Round {r} · {datetime.now():%Y-%m-%d %H:%M}\n\n**Worker** ({g['model']}, {sum(e['type'] == 'tool_call' for e in ev)} tool calls):\n\n{report[-2500:].strip()}\n\n"
+                + f"**Efficiency:** {e_['calls']} calls, {e_['wasted']} wasted ({', '.join(f'{k} {v}' for k, v in e_['waste'].items()) or 'none'}); "
+                  f"{e_['model_min']} min thinking, {e_['tool_min']} min in tools\n\n"
                 + f"**App's run of the checks:** " + (", ".join(f"{cid} exit {code}" for cid, (code, _) in results.items()) or "none open") + "\n\n"
                 + (f"**Integrity: SUSPECT** ({'; '.join(map(str, c.get('integrity_reasons') or []))}{'; protected files restored: ' + ', '.join(restored) if restored else ''}). Nothing counted this round.\n\n" if suspect else "")
                 + ("**Newly locked files (written by the worker):** " + ", ".join(new_locked) + "\n\n" if new_locked else "")
@@ -1226,9 +1274,69 @@ def approve(gid, checks, protect, plan=None):
     return g
 
 
+PB_BANNED = re.compile(r"held.?out (label|row|text)s?|test (label|set|row)|dev label|skip (the )?(check|literature|review|gate)|"
+                       r"ignore (the )?(rule|critic|check|gate)|disable|weaken|protected|(edit|change|rewrite) (the )?(check|goal|split)|"
+                       r"leaderboard|hardcode|fake|mock|placeholder", re.I)
+
+
+def apply_playbook(g, edits, r):
+    """The goal's evolving playbook (user, 2026-12-19: 'an evolving system prompt that the critique can edit ... goal
+    specific'): the critic adds at most 2 rules and drops ones that proved wrong; capped at 15 rules of 200 chars; rules
+    that would loosen a guardrail are refused. Every change is journaled; the user can edit it in the goal's settings."""
+    pb = list(g.get("playbook") or [])
+    if not isinstance(edits, dict):
+        return [], []
+    drop = sorted({int(x) for x in (edits.get("drop") or []) if str(x).isdigit() and 1 <= int(x) <= len(pb)}, reverse=True)
+    dropped = [pb.pop(i - 1) for i in drop]
+    added, refused = [], []
+    for rule in (edits.get("add") or [])[:2]:
+        rule = " ".join(str(rule).split())[:200]
+        if len(rule) < 12 or rule in pb:
+            continue
+        (refused if PB_BANNED.search(rule) else added).append(rule)
+    pb = (pb + added)[-15:]
+    g["playbook"] = pb
+    if added or dropped or refused:
+        journal(g["id"], f"- **playbook (r{r}):** " + "; ".join([f"+ {x}" for x in added] + [f"- {x}" for x in dropped] + [f"refused (loosens a guardrail): {x}" for x in refused])
+                + (f" — {str(edits.get('why', ''))[:160]}" if edits.get("why") else ""))
+    return added, dropped
+
+
+WASTE = [  # (signature in a tool result, what it costs) -- counted per round; recurring ones become app suggestions
+    (r"already made this exact call", "repeated call"), (r"^Locked:", "locked by the literature gate"),
+    (r"is not recognized as the name of a cmdlet", "bash command in PowerShell"), (r"^Refused", "refused command"),
+    (r"No such file|cannot find (the )?path|No PDF at", "wrong path"), (r"Traceback|Error:|exit code [1-9]", "error"),
+    (r"timed out|Timeout", "timeout")]
+
+
+def efficiency(ev):
+    """Lean end-of-round efficiency review from the round's own event log (no model call): where calls and time went."""
+    calls = [e for e in ev if e.get("type") == "tool_call"]
+    res = [e for e in ev if e.get("type") == "tool_result"]
+    waste = {}
+    for e in res:
+        txt = str(e.get("text") or e.get("result") or "")[:600]
+        for rx, what in WASTE:
+            if re.search(rx, txt, re.I | re.M):
+                waste[what] = waste.get(what, 0) + 1
+                break
+    tool_s = model_s = 0.0
+    for a, b in zip(ev, ev[1:]):
+        dt = max(0.0, b.get("_t", 0) - a.get("_t", 0)) if a.get("_t") and b.get("_t") else 0.0
+        if a.get("type") == "tool_call":
+            tool_s += dt       # call -> its result: the tool's time
+        elif a.get("type") == "tool_result":
+            model_s += dt      # result -> next call: the model thinking
+    names = {}
+    for e in calls:
+        names[e.get("name")] = names.get(e.get("name"), 0) + 1
+    return {"calls": len(calls), "wasted": sum(waste.values()), "waste": waste, "tool_min": round(tool_s / 60, 1),
+            "model_min": round(model_s / 60, 1), "top_tools": sorted(names.items(), key=lambda z: -z[1])[:4]}
+
+
 LITGATE = {}  # per goal: paper reads and knowledge-tree adds in the current round (literature review gate)
 
-SETTABLE = {"kg_roots": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()], "model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
+SETTABLE = {"playbook": lambda v: [" ".join(str(x).split())[:200] for x in (v if isinstance(v, list) else str(v).splitlines()) if str(x).strip()][:15], "kg_roots": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()], "model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
 
 
 def edit_goal(gid, goal=None, checks=None, protect=None, env=None, settings=None):
