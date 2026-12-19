@@ -958,6 +958,15 @@ Return JSON:
                           "result": str(c.get("outcome") or "")[:300], "passed": [x for x, _ in passed], "suspect": suspect,
                           "verdict": "win" if passed else "suspect" if suspect else {"good": "win", "some": "partial"}.get(progress, "loss")}])[-200:]
             g["no_progress"] = 0 if progress != "none" else g["no_progress"] + 1
+            # user (2026-12-19): "set introspection to do on no gain over 2 rounds". Gain = a check newly passes or the critic
+            # rates the round "good"; "some progress" no longer postpones introspection.
+            if "no_gain" not in g:  # first round under this rule: count the trailing rounds without gain from history
+                g["no_gain"] = 0
+                for h in reversed(g.get("history", [])):
+                    if h.get("passed") or h.get("progress") == "good":
+                        break
+                    g["no_gain"] += 1
+            g["no_gain"] = 0 if (passed or progress == "good") else g["no_gain"] + 1
             # user rule (2026-12-18): "if no improvement over 3 rounds do literature review again". Improvement = a check
             # newly passes or the critic rates the round "good" ("some" does not count).
             # user (2026-12-18): "it needs to do this literature review thing iteratively, it should go back to it when stuff
@@ -1048,15 +1057,15 @@ Return JSON:
 
     def escalate(self, g):
         """Keep trying, never by repeating. Introspection 180 (skills/introspection-180): after every 2 rounds without
-        progress, stop before a third attempt, reconstruct both attempts, name the mechanism that keeps the problem
+        gain (no check newly passing and no 'good' round), stop before a third attempt, reconstruct both attempts, name the mechanism that keeps the problem
         alive, reverse it, and restart from a new plan. Every 4: another model also takes over as worker.
         The goal and its checks never change."""
-        n = g["no_progress"]
+        n = g.get("no_gain", g["no_progress"])
         if not n or n % 2:
             return
         gid = g["id"]
         PHASE[gid] = "replan"
-        hist = [h for h in g.get("history", []) if h.get("progress") == "none"][-2:]
+        hist = g.get("history", [])[-2:]  # the last two rounds without gain
         rounds = journal_rounds(gid, [h["round"] for h in hist])
         v = self.ask_json(g["critic_model"], f"""Two attempts at this goal have failed. Do NOT propose a third attempt of the same kind.
 Apply Introspection 180: reconstruct both attempts and find the mechanism that keeps the problem alive.
@@ -1386,7 +1395,7 @@ def control(gid, what, comment=""):
             if g.get("deadline") and datetime.now() >= datetime.fromisoformat(g["deadline"]):
                 g["deadline"] = None  # resumed after the limit: no limit (stop it yourself)
             g["status"] = "queued" if g["checks"] else "queued"
-            g["no_progress"], g["errors"] = 0, 0
+            g["no_progress"], g["no_gain"], g["errors"] = 0, 0, 0
             CTRL.pop(gid, None)
         elif what == "replan" and g["status"] in ("awaiting_approval", "paused", "stopped"):
             g["checks"], g["status"], g["replan_note"] = [], "queued", comment
