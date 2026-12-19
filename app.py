@@ -262,8 +262,8 @@ def run_tool(name, args, opts):
             txt = " ".join(str(v) for v in a.values()).lower()
             if name in net or (name in ("run_command", "start_job", "terminal", "python") and re.search(r"\bkaggle\b|pip install|uv pip|git (clone|pull|push|fetch)|curl |wget |invoke-webrequest|huggingface-cli download|snapshot_download|ollama pull", txt)):
                 return ("Offline (no internet now, the user's rule): use only local things: search_papers / paper_reader on the local "
-                        "library, local models (Ollama, the Hugging Face cache: answerdotai/ModernBERT-large, bert-base-cased, the small LMs "
-                        "in PetruHack/models), local data and installed packages. No Kaggle, no web, no downloads.")
+                        "library, local models (Ollama, the Hugging Face cache, the project's own model folders), "
+                        "local data and installed packages. No Kaggle, no web, no downloads.")
         cg = opts.get("code_gate")
         if cg is not None:
             # From the literature on weak coding agents (2026-12-19): design before code (PaperCoder), lint every edit and
