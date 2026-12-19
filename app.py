@@ -256,6 +256,14 @@ def run_tool(name, args, opts):
                         f"read_paper) and {gate['kg']} of {gate.get('need_k', 3)} kg_add calls. Use search_papers / discover_papers, read the best "
                         "papers (each paper read is added to the tree automatically), and kg_add at least one claim or result of your own "
                         "under the right method or subfield; then code is unlocked.")
+        if opts.get("offline"):
+            net = ("discover_papers", "fetch_pdf", "fetch_data", "atlas_search", "atlas_expand", "atlas_download_pdfs", "atlas_ask",
+                   "atlas_extract", "browser_open", "browser_click", "browser_fill", "browser_read", "ask_claude")
+            txt = " ".join(str(v) for v in a.values()).lower()
+            if name in net or (name in ("run_command", "start_job", "terminal", "python") and re.search(r"\bkaggle\b|pip install|uv pip|git (clone|pull|push|fetch)|curl |wget |invoke-webrequest|huggingface-cli download|snapshot_download|ollama pull", txt)):
+                return ("Offline (no internet now, the user's rule): use only local things: search_papers / paper_reader on the local "
+                        "library, local models (Ollama, the Hugging Face cache: answerdotai/ModernBERT-large, bert-base-cased, the small LMs "
+                        "in PetruHack/models), local data and installed packages. No Kaggle, no web, no downloads.")
         cg = opts.get("code_gate")
         if cg is not None:
             # From the literature on weak coding agents (2026-12-19): design before code (PaperCoder), lint every edit and
@@ -274,8 +282,9 @@ def run_tool(name, args, opts):
             if name == "smoke_test":
                 if not cg["smoke_cmd"]:
                     return "This goal has no smoke test set."
+                unload_all()  # the smoke test may need the GPU: free it from the chat model (it reloads for the next step)
                 pr = subprocess.Popen(["powershell", "-NoProfile", "-Command", cg["smoke_cmd"]], cwd=guard.project_folder(opts.get("project")) or None, stdout=subprocess.PIPE,
-                                      stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                      stderr=subprocess.STDOUT, env=workbench.env_vars(""), text=True, encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 try:
                     out, _ = pr.communicate(timeout=1200)
                 except subprocess.TimeoutExpired:

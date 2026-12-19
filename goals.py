@@ -505,6 +505,9 @@ class Runner:
                 "_goal": gid, "preload": True, "cmd_cap_s": cmd_cap_s, "all_tools": True,
                 "role_system": role_prompt(g, "lit_reviewer" if (g.get("lit_need") or g.get("lit_due")) else "worker")
                 + ("\n\n" + role_prompt(g, "worker") if (g.get("lit_need") or g.get("lit_due")) else "")}
+        workbench.OFFLINE = bool(g.get("offline"))
+        if g.get("offline"):
+            opts["offline"] = True
         if g.get("model_file") and PHASE.get(gid) != "plan":
             opts["code_gate"] = {"gid": gid, "card": False, "dirty": False, "smoke_ok": False, "model_file": g["model_file"],
                                  "smoke_cmd": g.get("smoke_cmd") or "", "checks": check_scripts(g)}
@@ -1048,8 +1051,15 @@ Return JSON:
                 journal(gid, f"- targeted literature check due after round {r}: why did this fail? {need['focus'][:200]}")
             g["lit_need"], g["lit_due"] = None, False  # replaced by the 10-minute block + steady reading (2026-12-19)
             if g.get("lit_block"):
-                g["lit_block"] = False
-                journal(gid, f"- big literature review block done in round {r}; steady reading from now on")
+                # the block is 10 minutes of reading, not one round: a model that answers early gets another block round
+                g.setdefault("lit_block_since", datetime.now().isoformat(timespec="seconds"))
+                spent = (datetime.now() - datetime.fromisoformat(g["lit_block_since"])).total_seconds()
+                if spent >= 600:
+                    g["lit_block"] = False
+                    g.pop("lit_block_since", None)
+                    journal(gid, f"- big literature review block done after {spent / 60:.0f} min (round {r}); steady reading from now on")
+                else:
+                    journal(gid, f"- literature block: {spent / 60:.1f} of 10 min so far; the next round continues it")
             for cp in c.get("check_problems") or []:
                 if isinstance(cp, dict) and cp.get("id") in [x["id"] for x in g["checks"] if x["status"] != "met"]:
                     g.setdefault("check_doubts", {})[cp["id"]] = g.get("check_doubts", {}).get(cp["id"], 0) + 1
@@ -1496,7 +1506,7 @@ def efficiency(ev):
 
 LITGATE = {}  # per goal: paper reads and knowledge-tree adds in the current round (literature review gate)
 
-SETTABLE = {"continuous": bool, "app_suggestions": lambda v: [str(x)[:300] for x in v][:20], "suggestion_log": lambda v: [x for x in v if isinstance(x, dict)][-60:], "lit_block": bool, "pre_check": str, "smoke_cmd": str, "model_file": str, "playbook": lambda v: [" ".join(str(x).split())[:200] for x in (v if isinstance(v, list) else str(v).splitlines()) if str(x).strip()][:15], "kg_roots": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()], "model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
+SETTABLE = {"offline": bool, "continuous": bool, "app_suggestions": lambda v: [str(x)[:300] for x in v][:20], "suggestion_log": lambda v: [x for x in v if isinstance(x, dict)][-60:], "lit_block": bool, "pre_check": str, "smoke_cmd": str, "model_file": str, "playbook": lambda v: [" ".join(str(x).split())[:200] for x in (v if isinstance(v, list) else str(v).splitlines()) if str(x).strip()][:15], "kg_roots": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()], "model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
 
 
 def edit_goal(gid, goal=None, checks=None, protect=None, env=None, settings=None):

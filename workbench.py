@@ -195,10 +195,15 @@ def made_by_app(env):
     return bool(env) and Path(env, MARK).exists()
 
 
+OFFLINE = False  # set by a goal run with offline=True
+
+
 def env_vars(env):
     e = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
     e.setdefault("HF_HUB_DISABLE_XET", "1")  # Hugging Face downloads stall on Xet on this machine; plain HTTP resumes
     e.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    if OFFLINE:  # no network (user, 2026-12-19): load models from the local cache only, never wait on a download
+        e.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")
     if env:
         e["VIRTUAL_ENV"] = env
         e["PATH"] = str(Path(env) / "Scripts") + os.pathsep + e.get("PATH", "")
