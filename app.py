@@ -169,10 +169,28 @@ class ClientGone(Exception):
     """The browser window went away mid-answer."""
 
 
+def _exit_soon(delay=0.5):
+    """Exit for sure: session clean-up gets 5 s, then the process ends even if a session hangs (a copy that stayed
+    alive after a restart kept driving the same goal alongside the new one)."""
+    def go():
+        try:  # messages typed to a goal while its worker ran are kept for the next round
+            with INBOX_LOCK:
+                waiting = {k[5:]: [i.get("text", "") for i in v if i.get("text")] for k, v in INBOX.items() if k.startswith("goal-") and v}
+            for gid, texts in waiting.items():
+                goals.requeue(gid, texts)
+        except Exception:  # noqa: BLE001  (never block the exit)
+            pass
+        t = threading.Thread(target=workbench.kill_all, daemon=True)
+        t.start()
+        t.join(5)
+        os._exit(0)
+    threading.Timer(delay, go).start()
+
+
 def _restart_now():
     subprocess.Popen([sys.executable, str(HERE / "app.py")], cwd=str(HERE), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                      stdout=open(HERE / "bridge.log", "a"), stderr=subprocess.STDOUT, env=dict(os.environ, BRIDGE_RESTART="1"))
-    threading.Timer(0.5, lambda: (workbench.kill_all(), os._exit(0))).start()
+    _exit_soon(0.5)
 
 
 ALT_MODELS = [m.strip() for m in os.environ.get(
@@ -262,8 +280,8 @@ def run_tool(name, args, opts):
             txt = " ".join(str(v) for v in a.values()).lower()
             if name in net or (name in ("run_command", "start_job", "terminal", "python") and re.search(r"\bkaggle\b|pip install|uv pip|git (clone|pull|push|fetch)|curl |wget |invoke-webrequest|huggingface-cli download|snapshot_download|ollama pull", txt)):
                 return ("Offline (no internet now, the user's rule): use only local things: search_papers / paper_reader on the local "
-                        "library, local models (Ollama, the Hugging Face cache, the project's own model folders), "
-                        "local data and installed packages. No Kaggle, no web, no downloads.")
+                        "library, local models (Ollama, the Hugging Face cache: answerdotai/ModernBERT-large, bert-base-cased, the small LMs "
+                        "in the project's models folder), local data and installed packages. No Kaggle, no web, no downloads.")
         cg = opts.get("code_gate")
         if cg is not None:
             # From the literature on weak coding agents (2026-12-19): design before code (PaperCoder), lint every edit and
@@ -275,6 +293,9 @@ def run_tool(name, args, opts):
                 miss = [k for k in ("method", "papers", "steps", "hyperparams", "expected_cv") if not a.get(k)]
                 if miss or len(a.get("steps") or []) < 2:
                     return f"Card incomplete: give {', '.join(miss) or 'at least 2 steps'}. A card is the design the code must follow."
+                why = goals.card_blocked(cg["gid"])
+                if why:
+                    return why
                 goals.save_card(cg["gid"], a)
                 cg["card"] = True
                 return (f"Card saved and added to the knowledge tree. Now implement exactly this design in {cg['model_file']} "
@@ -282,6 +303,10 @@ def run_tool(name, args, opts):
             if name == "smoke_test":
                 if not cg["smoke_cmd"]:
                     return "This goal has no smoke test set."
+                mfp = Path(guard.project_folder(opts.get("project")) or ".", cg["model_file"])
+                bad = goals.model_name_error(mfp.read_text(encoding="utf-8", errors="replace") if mfp.is_file() else "", guard.project_folder(opts.get("project")))
+                if bad:
+                    return "SMOKE FAIL: " + bad
                 unload_all()  # the smoke test may need the GPU: free it from the chat model (it reloads for the next step)
                 pr = subprocess.Popen(["powershell", "-NoProfile", "-Command", cg["smoke_cmd"]], cwd=guard.project_folder(opts.get("project")) or None, stdout=subprocess.PIPE,
                                       stderr=subprocess.STDOUT, env=workbench.env_vars(""), text=True, encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -320,7 +345,7 @@ def run_tool(name, args, opts):
         if name == "restart_app":
             subprocess.Popen([sys.executable, str(HERE / "app.py")], cwd=str(HERE), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                              stdout=open(HERE / "bridge.log", "a"), stderr=subprocess.STDOUT, env=dict(os.environ, BRIDGE_RESTART="1"))
-            threading.Timer(3, lambda: (workbench.kill_all(), os._exit(0))).start()
+            _exit_soon(3)
             return "Restarting in 3 s; reload the page afterwards."
         if name in workbench.TOOL_NAMES:
             if not opts.get("code"):
@@ -1618,7 +1643,7 @@ class H(BaseHTTPRequestHandler):
                 return self.send(400, {"error": f"{type(e).__name__}: {e}"})
         if self.path == "/api/shutdown":
             self.send(200, {"ok": True})
-            threading.Timer(0.5, lambda: (workbench.kill_all(), os._exit(0))).start()
+            _exit_soon(0.5)
             return
         if self.path == "/api/restart":
             if ACTIVE["n"] and not body.get("force"):
@@ -1630,7 +1655,7 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/api/restart_old":
             subprocess.Popen([sys.executable, str(HERE / "app.py")], cwd=str(HERE), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                              stdout=open(HERE / "bridge.log", "a"), stderr=subprocess.STDOUT, env=dict(os.environ, BRIDGE_RESTART="1"))
-            threading.Timer(0.5, lambda: (workbench.kill_all(), os._exit(0))).start()
+            _exit_soon(0.5)
             return
         if self.path == "/api/approve":
             if body.get("id") in APPROVALS:
@@ -1799,17 +1824,21 @@ def start_mcp():
 def main():
     global worker, goal_runner
     worker = tasks.Worker(sys.modules[__name__])
-    if os.environ.get("BRIDGE_NO_GOALS") != "1":
-        goal_runner = goals.Runner(sys.modules[__name__])
-    threading.Thread(target=start_mcp, daemon=True).start()
-    threading.Thread(target=build_index, daemon=True).start()
-    threading.Thread(target=hub.start, daemon=True).start()
+    srv = None
     for _ in range(40):  # after a self-restart the old process may still hold the port for a moment
         try:
             srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
             break
         except OSError:
             time.sleep(0.5)
+    if srv is None:  # another copy serves the port: exit before starting anything (a portless copy once ran goals unseen)
+        print(f"port {PORT} is taken by another copy of the app; exiting", flush=True)
+        os._exit(1)
+    if os.environ.get("BRIDGE_NO_GOALS") != "1":
+        goal_runner = goals.Runner(sys.modules[__name__])
+    threading.Thread(target=start_mcp, daemon=True).start()
+    threading.Thread(target=build_index, daemon=True).start()
+    threading.Thread(target=hub.start, daemon=True).start()
     print(f"Local Research Bridge on http://127.0.0.1:{PORT}", flush=True)
     srv.serve_forever()
 

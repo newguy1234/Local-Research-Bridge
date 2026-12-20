@@ -855,6 +855,39 @@ function gGraph(node) {
   const nodes = Object.entries(GN).map(([k,[x,y,l]]) => `<g class="n ${k===node?'on':''} ${k==='won'&&node==='won'?'won':''}"><rect x="${x-W/2}" y="${y-H/2}" width="${W}" height="${H}"/><text x="${x}" y="${y}">${esc(l)}</text></g>`).join('');
   return `<svg class="gwf" viewBox="0 -12 980 200"><defs><marker id="gar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--muted,#888);stroke:none"/></marker></defs>${edges}${nodes}</svg>`;
 }
+function gScores(g, live) {  // score tracker (user, 2026-12-19)
+  const sl = (g.score_log || []).filter(x => x.score != null), cl = g.cv_log || [], best = g.best;
+  const m = /above\s+(0?\.\d+)/i.exec((g.checks||[]).map(c => c.text).join(' ') + ' ' + g.goal), target = m ? +m[1] : null;
+  const last = sl[sl.length - 1], bestH = sl.length ? Math.max(...sl.map(x => x.score)) : null, f4 = v => v == null ? '–' : v.toFixed(4);
+  const runF = (live || []).filter(x => x.score != null), job = (live || [])[0];
+  const tile = (k, v, sub) => `<div style="flex:1;min-width:120px;padding:6px 10px;border:1px solid var(--line,#333);border-radius:6px">
+      <div class="k" style="font-size:11px">${k}</div><div style="font-size:20px;font-weight:600">${v}</div><div class="k" style="font-size:11px">${sub||''}</div></div>`;
+  let h = `<h3>Score tracker <span class="k">held-out = the app's check · CV = training prompts only (chosen on CV, never on held-out)</span></h3>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px">` +
+    tile('Current held-out', f4(last && last.score), last ? `round ${last.round} · ${last.pass ? 'PASS' : 'not passing'}` : 'no check run yet') +
+    tile('Best held-out', f4(bestH), target != null ? `target ${target}` : '') +
+    tile('Best CV', f4(best && best.cv), best ? `round ${best.round} · ${esc(best.job)}` : 'no CV yet') +
+    tile('CV running now', job ? (runF.length ? f4(runF.reduce((a, x) => a + x.score, 0) / runF.length) : '…') : '–',
+         job ? `${esc(job.job)} · ${runF.length}/5 folds` + (runF.length ? ' · ' + runF.map(x => x.score.toFixed(3)).join(' ') : '') : 'no job') + `</div>`;
+  const pts = sl.map(x => ({r: x.round, v: x.score, c: '#e0a040'})).concat(cl.map(x => ({r: x.round, v: x.cv, c: '#4aa3df'})));
+  if (pts.length) {
+    const W = 640, H = 120, r0 = Math.min(...pts.map(p => p.r)), r1 = Math.max(...pts.map(p => p.r)) || r0 + 1, top = Math.max(1, target || 0);
+    const X = r => 30 + (W - 40) * (r - r0) / Math.max(1, r1 - r0), Y = v => H - 15 - (H - 25) * v / top;
+    let s = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:${W}px;height:auto">`;
+    [0, .25, .5, .75, 1].filter(v => v <= top).forEach(v => s += `<line x1="30" x2="${W-10}" y1="${Y(v)}" y2="${Y(v)}" stroke="#444" stroke-width=".5"/><text x="2" y="${Y(v)+3}" font-size="9" fill="#888">${v}</text>`);
+    if (target != null) s += `<line x1="30" x2="${W-10}" y1="${Y(target)}" y2="${Y(target)}" stroke="#5c5" stroke-dasharray="4 3"/><text x="${W-60}" y="${Y(target)-3}" font-size="9" fill="#5c5">target ${target}</text>`;
+    for (const c of ['#e0a040', '#4aa3df']) {
+      const q = pts.filter(p => p.c === c);
+      if (q.length > 1) s += `<polyline fill="none" stroke="${c}" stroke-width="1.2" points="${q.map(p => X(p.r) + ',' + Y(p.v)).join(' ')}"/>`;
+      q.forEach(p => s += `<circle cx="${X(p.r)}" cy="${Y(p.v)}" r="2.5" fill="${c}"><title>round ${p.r}: ${p.v.toFixed(4)}</title></circle>`);
+    }
+    s += `<text x="${W-10}" y="${H-2}" font-size="9" fill="#888" text-anchor="end">rounds ${r0}–${r1} · <tspan fill="#e0a040">● held-out</tspan> <tspan fill="#4aa3df">● CV</tspan></text></svg>`;
+    h += s;
+  }
+  if (cl.length) h += '<div class="k" style="font-size:12px">' + cl.slice(-8).reverse().map(x => `r${x.round} ${esc(x.method)}: CV ${x.cv.toFixed(4)}`).join('<br>') + '</div>';
+  return h;
+}
+
 function gRounds(hist) {
   const col = h => h.suspect ? '#e66' : h.passed.length ? '#6c9' : h.progress==='good' ? '#9d7' : h.progress==='some' ? '#db6' : '#777';
   return '<div class="grounds">' + (hist||[]).map(h => `<span style="background:${col(h)}" title="round ${h.round} · ${esc(h.t)} · ${esc(h.model)} · ${h.calls} tool calls · progress ${h.progress}${h.suspect?' · INTEGRITY SUSPECT':''}${h.passed.length?' · passed '+h.passed.join(','):''}">${h.round}</span>`).join('') + '</div>';
@@ -914,7 +947,7 @@ async function gOpen(id) {
   gEditing = g.status === 'awaiting_approval' ? id : null;
   const active = ['planning','running','waiting_job','queued'].includes(g.status);
   let h = `<h3>${esc(g.status)} · round ${g.round} · worker ${esc(g.model)} · critic ${esc(g.critic_model)} · overseer ${esc(g.overseer_model||'rules only')}${g.deadline?' · until '+esc(g.deadline.replace('T',' ')):' · no time limit'}</h3>
-    <div class="k" style="margin-bottom:4px">${esc(g.goal)}</div>` + gGraph(d.node) + gRounds(g.history) + gTree(g) + gEff(g) +
+    <div class="k" style="margin-bottom:4px">${esc(g.goal)}</div>` + gGraph(d.node) + gScores(g, d.cv_live) + gRounds(g.history) + gTree(g) + gEff(g) +
     `<div class="row">${active?`<button class="b" onclick="gCtl('pause')">Pause</button> <button class="b" onclick="gCtl('stop')">Stop</button>`:`<button class="b" onclick="gCtl('resume')">Resume</button>`}
      <input id="gSay" type="text" placeholder="instruction for the worker (read at its next step)" style="flex:1"><button class="b" onclick="gSay()">Send</button>
      <button class="b" onclick="gEditOpen()">Edit</button> <button class="b" onclick="gDelete()">Delete</button></div>
