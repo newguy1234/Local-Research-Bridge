@@ -27,9 +27,16 @@ jobs:
       - name: Tests (the ones that need no private paper library)
         shell: bash
         run: |
-          set -e
+          fail=0
           for t in tests/test_platform.py tests/test_goal_recovery.py tests/test_goal_template.py tests/test_goal_learning.py \
                    tests/test_workflow.py tests/test_runner_workflow.py tests/test_study.py tests/test_memory_profile.py \
                    tests/test_kg_outline.py tests/test_bridge_fixes.py tests/test_speed_queue.py _selftest.py; do
-            echo "::group::$t"; python "$t"; echo "::endgroup::"
+            echo "::group::$t"
+            if ! python "$t" > out.txt 2>&1; then
+              fail=1
+              msg=$(tail -c 3000 out.txt | python -c "import sys; print(sys.stdin.read().replace('%','%25').replace('\r','').replace('\n','%0A'))")
+              echo "::error title=$t failed on ${{ matrix.os }}::$msg"
+            fi
+            cat out.txt; echo "::endgroup::"
           done
+          exit $fail
