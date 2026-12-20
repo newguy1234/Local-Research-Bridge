@@ -420,6 +420,24 @@ def next_operator(g):
             + (f" (drafts available: {', '.join(sorted({x['method'][:50] for x in weaker})[:4])})" if weaker else "") + ".")
 
 
+def pre_state(g):
+    """Fingerprint of everything the pre-check's output depends on: the model file, every goal template, and the
+    predictions file it wrote. None if something is missing."""
+    try:
+        folder = Path(guard.project_folder(g["project"]) or ".")
+        mf = folder / (g.get("model_file") or "")
+        parts = [mf.read_bytes()] if g.get("model_file") else []
+        tdir = mf.parent / "goal_templates"
+        parts += [f.read_bytes() for f in sorted(tdir.glob("*.py"))] if tdir.is_dir() else []
+        preds = mf.parent.parent / "out" / "goal_heldout_preds.csv"  # <project>/src/goal_model.py -> <project>/out/
+        if not preds.is_file():
+            return None
+        parts += [preds.read_bytes()]
+        return hashlib.sha1(b"\0".join(parts)).hexdigest()[:16]
+    except OSError:
+        return None
+
+
 def model_label(path):
     """What a job ran, from the first line of its model file's docstring (the last design card can be older than the code)."""
     try:
@@ -988,6 +1006,12 @@ Return JSON: {{"checks": [{{"text": "...", "verify": "...", "pass_if": "...", "s
             journal(g["id"], f"- checks wait: job {', '.join(busy)} is still running (one GPU job at a time); they run once it ends")
             return res
         pre = (g.get("pre_check") or "").strip()
+        same = pre_state(g) if pre else None
+        if pre and same and same == g.get("pre_state"):
+            # the model code and the predictions file are exactly as the app's last pre-check left them: running it again
+            # (about an hour for a fine-tuned encoder) would only rewrite the same file (seeded models)
+            journal(g["id"], "- app's pre-check skipped: model code and regenerated predictions unchanged since the last pre-check")
+            pre = ""
         if pre and any(c["status"] != "met" for c in g["checks"]):
             # provenance (user, 2026-12-19): the app itself regenerates the predictions from the model file before the checks,
             # so only results the system produces count, not files tuned by hand.
@@ -1000,6 +1024,9 @@ Return JSON: {{"checks": [{{"text": "...", "verify": "...", "pass_if": "...", "s
             except subprocess.TimeoutExpired:
                 code, out = 1, "timed out after 240 min"
             journal(g["id"], f"- app's pre-check (`{pre[:120]}`): exit {code}")
+            if code == 0:
+                with _lock:
+                    g2 = load(g["id"]); g2["pre_state"] = pre_state(g2); save(g2)
             if code != 0:
                 return {c["id"]: (1, f"the app's pre-check failed (exit {code}), so the predictions were not regenerated:\n{out}")
                         for c in g["checks"] if not (only_open and c["status"] == "met")}
@@ -1141,6 +1168,8 @@ LESSONS FROM PAST HACKATHONS OF THIS KIND (what worked and failed before; do not
 
 CV RESULTS SO FAR (every measured model, newest last; never re-run a row, build on the best):
 {chr(10).join(f"- r{x['round']} {x['method']}: CV {x['cv']:.4f}" for x in (g.get('cv_log') or [])[-10:]) or '(none yet)'}
+
+FIRST TWO TOOL CALLS THIS ROUND (the user's reading rule; code, commands and jobs stay locked until both are done): (1) search_papers with a query about this step, (2) read_paper on one result you have not read yet. Then do the operator below.
 
 THIS STEP'S OPERATOR (the app's search policy; do this one thing this round): {' - '.join(next_operator(g))}
 
