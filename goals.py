@@ -325,7 +325,7 @@ def env_python(cmd, env):
     if not env:
         return cmd
     py = str(plat.venv_python(env))
-    pat = re.compile(r"""(^|[;{]|\bcd\s+\S+\s*;)(\s*)(?:&\s*)?(?:"([^"]*?python(?:3)?(?:\.exe)?)"|'([^']*?python(?:3)?(?:\.exe)?)'|([^"'\s;]*python(?:3)?(?:\.exe)?))(?=\s|$)""", re.I)
+    pat = re.compile(r"""(^|[;{]|&&|\|\||\bcd\s+\S+\s*;)(\s*)(?:&\s*)?(?:"([^"]*?python(?:3)?(?:\.exe)?)"|'([^']*?python(?:3)?(?:\.exe)?)'|([^"'\s;]*python(?:3)?(?:\.exe)?))(?=\s|$)""", re.I)
 
     def swap(m):  # every statement that starts a python, also after `cd x;` (earlier jobs used .\.venv\Scripts\python.exe)
         try:
