@@ -27,3 +27,29 @@ def load():
             out.setdefault(name, {"name": name, "description": meta.get("description", "")[:400], "body": body.strip(),
                                   "path": str(f), "source": "app" if root == HERE / "skills" else str(root)})
     return out
+
+
+STATS = HERE / "data" / "skill_stats.json"
+
+
+def stats():
+    try:
+        return json.loads(STATS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def record_use(name):
+    """Count a load, so the Skills tab can show which skills are used and which never are."""
+    import time
+    s = stats()
+    e = s.setdefault(name, {"uses": 0})
+    e["uses"] += 1
+    e["last"] = time.strftime("%Y-%m-%d %H:%M")
+    STATS.parent.mkdir(exist_ok=True)
+    STATS.write_text(json.dumps(s, indent=1), encoding="utf-8")
+
+
+def menu(sk, width=90):
+    """'name: description' lines for the system prompt."""
+    return "\n".join(f"- {n}: {v['description'][:width]}" for n, v in sk.items())

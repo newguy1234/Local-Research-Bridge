@@ -419,6 +419,8 @@ def run_tool(name, args, opts):
                 return (r.stdout + r.stderr).strip()[:6000]
         if name == "use_skill":
             sk = skillmod.load().get(a.get("name", ""))
+            if sk:
+                skillmod.record_use(sk["name"])
             return f"Skill {sk['name']}:\n{sk['body']}" if sk else "No such skill. Available: " + ", ".join(skillmod.load())
         if name == "paper_reader":
             ref = str(a.get("path") or a.get("paper") or a.get("id") or "").strip()
@@ -637,7 +639,7 @@ def lean_context(question, opts):
 
 
 def build_system(opts, sk, level):
-    system = SYSTEM + "\n\nSkills (load one with use_skill(name) when a task fits): " + ", ".join(sk)
+    system = SYSTEM + "\n\nSkills (load one with use_skill(name) when a task fits):\n" + skillmod.menu(sk)
     for name in opts.get("skills") or []:
         if name in sk:
             system += f"\n\nActive skill '{name}' (follow it):\n{sk[name]['body']}"
@@ -1357,7 +1359,9 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/browser/sites":
             return self.send(200, browser.allowed_sites())
         if u.path == "/api/skills":
-            return self.send(200, [{k: v[k] for k in ("name", "description", "source", "body")} for v in skillmod.load().values()])
+            st = skillmod.stats()
+            return self.send(200, [dict({k: v[k] for k in ("name", "description", "source", "body")}, **st.get(v["name"], {"uses": 0}))
+                                   for v in skillmod.load().values()])
         if u.path == "/api/harnesses":
             return self.send(200, list(load_harnesses().values()))
         if u.path == "/api/atlas/collections":
