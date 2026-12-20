@@ -268,6 +268,8 @@
   <h3>What it has learned about you <span class="k">(from "remember", 👍/👎 feedback with comments, and what you add here)</span></h3>
   <div class="row"><input id="mNew" type="text" style="flex:1" placeholder="Teach it something, e.g. 'Always report results as a table with the baseline'"><select id="mType"><option>preference</option><option>correction</option><option>fact</option></select><button class="b" onclick="memAdd()">Add</button></div>
   <div id="mList"></div>
+  <h3>Learned without being told <span class="k">(language, recurring topics, depth, skills; kept on this computer only)</span></h3>
+  <div id="pSum" class="k"></div><div class="row"><button class="b" onclick="post('/api/profile/forget').then(pLoad)">Forget all of this</button></div>
 </div></section>
 
 <section id="modelView" class="view"><div class="wrap">
@@ -346,7 +348,7 @@ let history = [], busy = false, models = [];
 const save = () => { localStorage.lrb = JSON.stringify(S); foot(); };
 function foot() { const fm = $('fModel'); if (models.length) fm.innerHTML = models.map(m => `<option ${m===S.model?'selected':''}>${esc(m)}</option>`).join(''); else fm.innerHTML = `<option>${esc(S.model)}</option>`; $('fDev').value=S.device; $('fCtx').value=S.ctx; $('fThink').textContent=S.think?'on':'off'; $('fTools').textContent=S.tools?'on':'off'; $('fClaude').textContent=S.claude?'on':'off'; $('fLevel').value=S.level; $('fLang').value=S.lang||'auto'; $('fMode').value=S.approval; $('fCode').textContent=S.code?'on':'off'; $('fBrowser').textContent=S.browser?'on':'off'; $('fSkills').textContent=S.skills.length?'skills: '+S.skills.join(', '):''; }
 async function post(url, body={}) { const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)}); return r.json(); }
-document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { document.querySelectorAll('#tabs button,.view').forEach(x => x.classList.remove('on')); b.classList.add('on'); $(b.dataset.v).classList.add('on'); if (b.dataset.v==='libView' && !$('libOut').dataset.done) lib(); if (b.dataset.v==='atlasView') cols(); ({agentView:agents, kgView:kgLoad, taskView:tLoad, ctxView:ctxLoad, goalView:gLoad})[b.dataset.v]?.(); });
+document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { document.querySelectorAll('#tabs button,.view').forEach(x => x.classList.remove('on')); b.classList.add('on'); $(b.dataset.v).classList.add('on'); if (b.dataset.v==='libView' && !$('libOut').dataset.done) lib(); if (b.dataset.v==='atlasView') cols(); ({agentView:agents, kgView:kgLoad, taskView:tLoad, ctxView:() => { ctxLoad(); pLoad(); }, goalView:gLoad})[b.dataset.v]?.(); });
 function say(html, cls='a') { const d = document.createElement('div'); d.className = cls; d.innerHTML = html; logw.appendChild(d); log.scrollTop = log.scrollHeight; return d; }
 
 function updShow(r) {
@@ -609,6 +611,7 @@ async function warm(m) {
   tick();
 }
 
+async function pLoad() { const r = await (await fetch('/api/profile')).json(); $('pSum').textContent = r.summary || `Not enough yet (${r.profile.messages||0} messages; it starts after 5).`; }
 async function lib() {
   const qq = $('libQ').value.trim(); $('libOut').dataset.done = 1;
   const ps = await (await fetch('/api/papers' + (qq ? '?q=' + encodeURIComponent(qq) : ''))).json();

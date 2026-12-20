@@ -39,6 +39,7 @@ from mcp_client import MCPHub
 import platform_util as plat
 import updater
 import study
+import web
 from urllib.parse import parse_qs, urlparse
 
 HERE = Path(__file__).resolve().parent
@@ -546,6 +547,10 @@ def run_tool(name, args, opts):
             if sk:
                 skillmod.record_use(sk["name"])
             return f"Skill {sk['name']}:\n{sk['body']}" if sk else "No such skill. Available: " + ", ".join(skillmod.load())
+        if name == "web_search":
+            if opts.get("offline") or workbench.OFFLINE:
+                return "Offline mode: web search is off for this run."
+            return web.fmt(web.search(a["query"], int(a.get("k") or 8)))
         if name == "study_source":
             ref = str(a.get("ref") or a.get("path") or a.get("id") or "").strip()
             if ref.lower().endswith(".pdf") and not study.is_url(ref):
@@ -788,7 +793,7 @@ def build_system(opts, sk, level):
             system += "\n\n" + workbench.brief(opts)
         except Exception as e:
             print("hardware brief:", e, flush=True)
-    mem = memory.prompt_block()
+    mem = memory.prompt_block(query=opts.get("_question", ""))
     if mem:
         system += "\n\n" + mem
     notes = NOTES.read_text(encoding="utf-8").strip() if NOTES.exists() else ""
@@ -802,6 +807,7 @@ def build_system(opts, sk, level):
         system += "\n\nAnswer briefly: the answer first, then only the evidence needed."
     if opts.get("extra_system"):
         system += "\n\n" + opts["extra_system"]
+    system += "\n\n" + (web.RULES if web.online() and not opts.get("offline") and not workbench.OFFLINE else web.OFFLINE_RULE)
     lang = opts.get("_lang")
     if lang in rag.LANG_RULE:  # last, so it is the freshest instruction (multilingual RAG drifts back to English)
         system += "\n\n" + rag.CROSS_LINGUAL + "\n" + rag.LANG_RULE[lang]
@@ -1109,13 +1115,20 @@ def chat(body, emit):
     opts["model"] = model
     sk = skillmod.load()
     use_tools = level["tools"] and opts.get("tools", True)
-    tools = (BUILTIN + reader.TOOLS + study.TOOLS + discover.TOOLS + library_graph.TOOLS + [SKILL_TOOL] + memory.TOOLS + tasks.TOOLS + [t for t in route_tools(body["messages"], opts, level) if t not in tasks.TOOLS] + (browser.TOOLS if opts.get("browser") else [])
+    use_web = web.online() and not opts.get("offline") and not workbench.OFFLINE
+    tools = (BUILTIN + reader.TOOLS + study.TOOLS + (web.TOOLS if use_web else []) + discover.TOOLS + library_graph.TOOLS + [SKILL_TOOL] + memory.TOOLS + tasks.TOOLS + [t for t in route_tools(body["messages"], opts, level) if t not in tasks.TOOLS] + (browser.TOOLS if opts.get("browser") else [])
              + (CODE_TOOLS + workbench.TOOLS + [SELF_TOOL] if opts.get("code") else []) + (goals.TOOLS if opts.get("_goal") else [])
              + ([CLAUDE_TOOL] if opts.get("claude") else []) + hub.ollama_tools()) if use_tools else []
     opts["_emit"] = emit
     opts["_session"] = f"goal-{opts['_goal']}" if opts.get("_goal") else (cid or "default")  # whose terminal / Python session
     last_user = next((m.get("content") or "" for m in reversed(body["messages"]) if m.get("role") == "user"), "")
     opts["_lang"] = opts.get("lang") if opts.get("lang") not in (None, "", "auto", "en") else ("" if opts.get("lang") == "en" else rag.lang_of(last_user))
+    opts["_question"] = last_user[:2000]
+    if not opts.get("_goal") and not opts.get("unattended") and last_user:
+        try:  # learn the user over time (language, topics, depth, skills); local file, no model call
+            memory.observe(last_user[:4000], rag.lang_of(last_user), opts.get("level", ""), opts.get("skills") or [])
+        except Exception as e:
+            print("profile:", e, flush=True)
     msgs = [{"role": "system", "content": build_system(opts, sk, level)}] + body["messages"]
     if (not level["tools"] or opts.get("preload", True)) and body["messages"] and body["messages"][-1]["role"] == "user" and len(body["messages"][-1]["content"]) < 4000:
         ctxt = lean_context(body["messages"][-1]["content"], opts)
@@ -1533,6 +1546,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, updater.check(max_age_s=6 * 3600))
             except Exception as e:
                 return self.send(200, {"ok": False, "error": str(e)})
+        if u.path == "/api/profile":
+            return self.send(200, {"profile": memory.profile(), "summary": memory.profile_block()})
         if u.path == "/api/skills":
             st = skillmod.stats()
             return self.send(200, [dict({k: v[k] for k in ("name", "description", "source", "body")}, **st.get(v["name"], {"uses": 0}))
@@ -1827,6 +1842,9 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, json.loads(json.dumps(r, default=str)))
             except Exception as e:
                 return self.send(500, {"error": f"{type(e).__name__}: {e}"})
+        if self.path == "/api/profile/forget":
+            memory.forget_profile()
+            return self.send(200, {"ok": True})
         if self.path == "/api/study/digest":  # whole-paper / web-page digest, streamed as progress lines then the digest
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
