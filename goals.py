@@ -1090,6 +1090,8 @@ Return JSON: {{"checks": [{{"id": "C1", "pass": true or false, "evidence": "exac
         with _lock:
             g = load(gid)
             inbox, g["inbox"] = g["inbox"], []
+            if inbox:  # the newest two instructions stay in every brief until newer ones replace them
+                g["directives"] = (g.get("directives", []) + inbox)[-2:]
             job_result = g.pop("job_result", "")
             if "tried" not in g:  # goals from before the attempt ledger: rebuild it from the critic's round notes
                 import re as _re
@@ -1164,6 +1166,7 @@ WHAT EARLIER ROUNDS ESTABLISHED: {' '.join(g['notes'][-12:]) or '(nothing yet)'}
 CRITIC'S OBJECTIONS FROM THE LAST ROUND (answer each: fix it, or show output proving it wrong):
 {chr(10).join('- ' + o for o in g['objections']) or '(none)'}
 {('NEW INSTRUCTIONS FROM THE USER (these come first):' + chr(10) + chr(10).join('- ' + x for x in inbox)) if inbox else ''}
+{('STANDING INSTRUCTIONS (the latest from the user or Claude; they come before the plan and the objections until done):' + chr(10) + chr(10).join('- ' + x for x in g.get('directives', []) if x not in inbox)) if [x for x in g.get('directives', []) if x not in inbox] else ''}
 {('RESULT OF THE JOB YOU WAITED FOR:' + chr(10) + job_result) if job_result else ''}
 
 LESSONS FROM PAST HACKATHONS OF THIS KIND (what worked and failed before; do not repeat a failed one):
@@ -1468,6 +1471,10 @@ Apply Introspection 180: reconstruct both attempts and find the mechanism that k
 GOAL (fixed): {g['goal']}
 CHECKS (fixed): {json.dumps([{k: x[k] for k in ('id', 'text', 'verify', 'pass_if', 'status')} for x in g['checks']], ensure_ascii=False)}
 PLAN SO FAR: {json.dumps(g['plan'], ensure_ascii=False)}
+STANDING INSTRUCTIONS (keep them in the new plan): {json.dumps(g.get('directives', []), ensure_ascii=False)}
+THE APP'S OPERATOR FOR THE NEXT STEP: {' - '.join(next_operator(g))}
+FACTS ABOUT THE APP: it runs the held-out check (--final + check script) itself after every model change; --final jobs are refused;
+choices go by 5-fold CV (start_job). The reading rule is two calls (search_papers, read_paper) at the start of each round, not a plan step.
 NOTES: {' '.join(g['notes'][-12:])}
 LAST OBJECTIONS: {json.dumps(g['objections'], ensure_ascii=False)}
 THE TWO FAILED ROUNDS (journal):
@@ -1484,7 +1491,7 @@ Return JSON: {{"recurrence": "...", "count": "2|3|4|unknown", "attempts": [{{"hy
         with _lock:
             g = load(gid)
             if v.get("plan"):
-                g["plan"] = [str(x) for x in v["plan"]][:12]
+                g["plan"] = [str(x) for x in v["plan"] if not re.search(r"--final|ntl_goal_check|check script|search_papers|read_paper|kg_add", str(x))][:12] or g["plan"]
                 g["next"] = (f"New strategy ({v.get('root', '?')} -> {v.get('opposite', '?')}): {v.get('strategy', '')}. First: {g['plan'][0]}"
                              + (f" Before acting, get this missing observation: {v['missing']}" if v.get("missing") else ""))
             rules = v.get("rules") or {}
@@ -1897,7 +1904,7 @@ def efficiency(ev):
 
 LITGATE = {}  # per goal: paper reads and knowledge-tree adds in the current round (literature review gate)
 
-SETTABLE = {"cv_log": lambda v: [x for x in v if isinstance(x, dict) and "cv" in x][-200:], "stuck_critic": str, "stuck_critic_ctx": int, "task_kinds": lambda v: [s.strip().lower() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()][:8], "env": str, "score_log": lambda v: [x for x in v if isinstance(x, dict)][-200:], "playbook_pinned": list, "offline": bool, "continuous": bool, "app_suggestions": lambda v: [str(x)[:300] for x in v][:20], "suggestion_log": lambda v: [x for x in v if isinstance(x, dict)][-60:], "lit_block": bool, "pre_check": str, "smoke_cmd": str, "model_file": str, "playbook": lambda v: [" ".join(str(x).split())[:200] for x in (v if isinstance(v, list) else str(v).splitlines()) if str(x).strip()][:15], "kg_roots": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()], "model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
+SETTABLE = {"directives": lambda v: [str(x)[:2000] for x in v][-2:], "cv_log": lambda v: [x for x in v if isinstance(x, dict) and "cv" in x][-200:], "stuck_critic": str, "stuck_critic_ctx": int, "task_kinds": lambda v: [s.strip().lower() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()][:8], "env": str, "score_log": lambda v: [x for x in v if isinstance(x, dict)][-200:], "playbook_pinned": list, "offline": bool, "continuous": bool, "app_suggestions": lambda v: [str(x)[:300] for x in v][:20], "suggestion_log": lambda v: [x for x in v if isinstance(x, dict)][-60:], "lit_block": bool, "pre_check": str, "smoke_cmd": str, "model_file": str, "playbook": lambda v: [" ".join(str(x).split())[:200] for x in (v if isinstance(v, list) else str(v).splitlines()) if str(x).strip()][:15], "kg_roots": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()], "model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
 
 
 def edit_goal(gid, goal=None, checks=None, protect=None, env=None, settings=None):
