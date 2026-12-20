@@ -883,6 +883,8 @@ function gDash(d) {  // live dashboard: only numbers the app measured or the cri
     <div class="gd-card"><span class="k">round</span><b>${g.round||0}</b></div>
     <div class="gd-card"><span class="k">active task</span><b style="font-size:13px">${active ? esc(active.id + ' ' + active.title.slice(0,40)) : '-'}</b></div>
     <div class="gd-card"><span class="k">rounds with gain / none</span><b>${ok} / ${bad}</b><span class="k">${it.length ? Math.round(100*ok/it.length) + '% success' : 'no rounds yet'}</span></div>
+    <div class="gd-card"><span class="k">LLM calls · tokens</span><b>${(g.usage?.llm_calls||0)}</b><span class="k">${Math.round(((g.usage?.prompt_tokens||0)+(g.usage?.output_tokens||0))/1000)}k tokens${g.template?.budget?.llm_calls ? ' of ' + g.template.budget.llm_calls + ' calls' : ''}</span></div>
+    <div class="gd-card"><span class="k">context · machine</span><b>${g.usage?.ctx ? Math.round(100*g.usage.ctx_used/g.usage.ctx)+'%' : '-'}</b><span class="k">${g.usage?.ctx ? g.usage.ctx_used+' of '+g.usage.ctx+' tokens' : ''}${g.usage?.machine?.load1!=null ? ' · load '+g.usage.machine.load1+'/'+g.usage.machine.cpus : ''}${g.usage?.seconds ? ' · '+Math.round(g.usage.seconds/60)+' min run' : ''}</span></div>
     <div class="gd-card"><span class="k">errors (recovered)</span><b>${(g.recovery?.history||[]).length}</b><span class="k">${esc(g.recovery?.class||'')}</span></div></div>`;
   h += `<div class="k">Progress (${pr.basis === 'checks' ? `${pr.checks_met} of ${pr.checks} checks passed, run by the app` : pr.basis === 'tasks' ? `${pr.tasks_done} of ${pr.tasks} tasks done, ${pr.tasks_verified} verified` : 'no checks or tasks yet'})</div>`
     + (frac == null ? '' : `<div class="gd-bar"><i style="width:${frac}%"></i></div>`);

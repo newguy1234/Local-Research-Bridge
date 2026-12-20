@@ -1028,6 +1028,20 @@ def text_tool_calls(text, names):
     return calls
 
 
+USAGE = {"calls": 0, "prompt_tokens": 0, "output_tokens": 0, "last_ctx_used": 0, "last_ctx": 0}  # every Ollama request, app-wide
+_usage_lock = threading.Lock()
+
+
+def note_usage(d, ctx=0):
+    """Count one finished Ollama request (Ollama reports exact token counts); goal runs read the deltas per round."""
+    with _usage_lock:
+        USAGE["calls"] += 1
+        USAGE["prompt_tokens"] += int(d.get("prompt_eval_count") or 0)
+        USAGE["output_tokens"] += int(d.get("eval_count") or 0)
+        if ctx:
+            USAGE["last_ctx_used"], USAGE["last_ctx"] = int(d.get("prompt_eval_count") or 0) + int(d.get("eval_count") or 0), int(ctx)
+
+
 def installed_models():
     try:
         return [m["name"] for m in get("/api/tags")["models"]]
@@ -1192,6 +1206,7 @@ def chat(body, emit):
                 emit({"type": "token", "text": m["content"]})
             calls += m.get("tool_calls") or []
             if d.get("done"):
+                note_usage(d, ctx)
                 pe, pd, ld = d.get("prompt_eval_count", 0), d.get("prompt_eval_duration", 0) / 1e9, d.get("load_duration", 0) / 1e9
                 emit({"type": "stats", "text": f"read {pe} tokens in {pd:.1f}s · wrote {d.get('eval_count', 0)} tokens at "
                       f"{d.get('eval_count', 0) / max(d.get('eval_duration', 1) / 1e9, 1e-9):.1f}/s · load {ld:.1f}s · total {d.get('total_duration', 0) / 1e9:.1f}s"})

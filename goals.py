@@ -208,6 +208,46 @@ def create(goal, project, model, critic_model="", overseer_model="auto", hours=0
     return g
 
 
+# ------------------------------------------------------------------ resources
+def add_usage(g, before, after, seconds):
+    u = g.setdefault("usage", {"llm_calls": 0, "prompt_tokens": 0, "output_tokens": 0, "seconds": 0, "rounds": []})
+    d = {k: max(0, int(after.get(k, 0)) - int(before.get(k, 0))) for k in ("calls", "prompt_tokens", "output_tokens")}
+    u["llm_calls"] += d["calls"]
+    u["prompt_tokens"] += d["prompt_tokens"]
+    u["output_tokens"] += d["output_tokens"]
+    u["seconds"] += int(seconds)
+    u["ctx_used"], u["ctx"] = after.get("last_ctx_used", 0), after.get("last_ctx", 0)
+    u["rounds"] = (u.get("rounds", []) + [{"round": g.get("round"), **d, "seconds": int(seconds)}])[-200:]
+    u["machine"] = machine_snapshot()
+
+
+def machine_snapshot():
+    """CPU load and memory now (no extra packages)."""
+    out = {}
+    try:
+        out["load1"] = round(os.getloadavg()[0], 2)
+        out["cpus"] = os.cpu_count()
+    except (OSError, AttributeError):
+        pass
+    tot = plat.total_ram_mb()
+    if tot:
+        out["ram_mb"] = int(tot)
+        if plat.IS_MAC:
+            out["ram_free_mb"] = int(plat.mac_gpu_free_mb())
+    return out
+
+
+def budget_exceeded(g):
+    """'' or why the goal's own budget (rounds, LLM calls from its template) is used up."""
+    b = (g.get("template") or {}).get("budget") or {}
+    u = g.get("usage") or {}
+    if b.get("rounds") and g.get("round", 0) > b["rounds"]:
+        return f"the round budget is used up ({b['rounds']} rounds)"
+    if b.get("llm_calls") and u.get("llm_calls", 0) >= b["llm_calls"]:
+        return f"the LLM-call budget is used up ({u['llm_calls']} of {b['llm_calls']} calls)"
+    return ""
+
+
 # ------------------------------------------------------------------ protected files (evaluation code, test data)
 def _sha(p):
     try:
@@ -772,6 +812,8 @@ class Runner:
             try:
                 r = json.loads(urllib.request.urlopen(urllib.request.Request(a.OLLAMA + "/api/chat", json.dumps(req).encode(),
                                                                              {"Content-Type": "application/json"}), timeout=1800).read())
+                if hasattr(a, "note_usage"):
+                    a.note_usage(r, ctx)
                 return _json_from(r["message"]["content"]) or {}
             except urllib.error.HTTPError as e:
                 if "think" in e.read().decode("utf-8", "replace").lower() and "think" in req:
@@ -879,6 +921,9 @@ class Runner:
                 return
             if g.get("deadline") and datetime.now() >= datetime.fromisoformat(g["deadline"]):
                 return self.finish(g, "out_of_time", "the time limit you set is used up")
+            over = budget_exceeded(g)
+            if over:
+                return self.finish(g, "out_of_budget", over)
             while getattr(self.app, "ACTIVE", {}).get("n"):  # you are chatting: wait between rounds rather than compete for the GPU
                 LIVE[gid] = [{"type": "info", "text": "paused between rounds while you use the chat…"}]
                 if CTRL.get(gid) in ("stop", "pause"):
@@ -898,6 +943,7 @@ class Runner:
                 self.scale = recovery.ctx_scale(g)
                 phase = "plan" if not g["checks"] else "wait" if g.get("waiting") else "round"
                 recovery.begin(gdir(gid), g, phase)
+                u0, t0 = dict(getattr(self.app, "USAGE", {})), time.time()
                 try:
                     if phase == "plan":
                         self.plan(g)
@@ -907,6 +953,10 @@ class Runner:
                         self.round(g)
                 finally:
                     recovery.end(gdir(gid))  # ended (well or not) without the process dying
+                    with _lock:  # resource accounting for this round (exact counts from Ollama)
+                        gg = load(gid)
+                        add_usage(gg, u0, getattr(self.app, "USAGE", {}), time.time() - t0)
+                        save(gg)
                 with _lock:
                     g = load(gid)
                     recovery.on_success(g)
@@ -2133,7 +2183,7 @@ def control(gid, what, comment=""):
                 CTRL[gid] = what
             elif g["status"] in ("queued", "awaiting_approval", "paused") and not (what == "pause" and g["status"] == "paused"):
                 g["status"] = "stopped" if what == "stop" else "paused"
-        elif what == "resume" and g["status"] in ("paused", "out_of_time", "failed", "stopped", "blocked"):
+        elif what == "resume" and g["status"] in ("paused", "out_of_time", "out_of_budget", "failed", "stopped", "blocked"):
             g.pop("blocked_reason", None)
             if g.get("recovery"):
                 g["recovery"].update(streak=0, fp="")
