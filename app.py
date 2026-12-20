@@ -1130,6 +1130,8 @@ def chat(body, emit):
         except Exception as e:
             print("profile:", e, flush=True)
     msgs = [{"role": "system", "content": build_system(opts, sk, level)}] + body["messages"]
+    if opts.get("_lang") in rag.LANG_NUDGE and msgs[-1].get("role") == "user" and isinstance(msgs[-1].get("content"), str):
+        msgs[-1] = dict(msgs[-1], content=msgs[-1]["content"] + rag.LANG_NUDGE[opts["_lang"]])  # a copy: history keeps the user's words
     if (not level["tools"] or opts.get("preload", True)) and body["messages"] and body["messages"][-1]["role"] == "user" and len(body["messages"][-1]["content"]) < 4000:
         ctxt = lean_context(body["messages"][-1]["content"], opts)
         emit({"type": "tool_result", "name": "retrieved sources (lean)", "text": ctxt[:4000]})

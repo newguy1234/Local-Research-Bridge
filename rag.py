@@ -63,12 +63,19 @@ def lang_of(text):
 
 
 LANG_RULE = {
-    "yue": "The user writes in Cantonese. Reply in written Cantonese (粵語書面語, Traditional characters, e.g. 係/嘅/咗/唔), "
-           "not Mandarin, for the whole answer, even when the sources are in English. Keep paper titles, ids and code as they are.",
+    "yue": "The user writes in Cantonese. Reply in spoken-style written Cantonese (廣東話口語, Traditional characters) for the "
+           "whole answer, NOT standard written Chinese: use 係 not 是, 嘅 not 的, 佢/佢哋 not 他/他們, 唔 not 不, 冇 not 沒有, "
+           "咗 for completed actions, 喺 not 在, 呢個/嗰個 not 這個/那個, 點解 not 為什麼. Example: not 「這是因為模型沒有找到正確的資料」 "
+           "but 「呢個係因為個模型冇搵到啱嘅資料」. Keep paper titles, ids, code and technical terms as they are.",
     "zh-Hant": "The user writes in Chinese with Traditional characters. Reply in Mandarin Chinese using Traditional characters "
                "(繁體中文) for the whole answer, even when the sources are in English. Keep paper titles, ids and code as they are.",
     "zh-Hans": "The user writes in Mandarin Chinese. Reply in Simplified Chinese (简体中文) for the whole answer, even when the "
                "sources are in English. Keep paper titles, ids and code as they are.",
+}
+LANG_NUDGE = {  # appended to the latest user message as sent to the model (not stored): the most recent instruction wins
+    "yue": "\n\n（請用廣東話口語回答：係、嘅、佢哋、唔、冇、咗、喺、呢個。）",
+    "zh-Hant": "\n\n（請用繁體中文回答。）",
+    "zh-Hans": "\n\n（请用简体中文回答。）",
 }
 CROSS_LINGUAL = ("The paper library is mostly in English: when the question is in Chinese, call search_papers with English "
                  "keywords as query and the Chinese wording in more_queries.")
