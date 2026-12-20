@@ -500,6 +500,18 @@ def card_blocked(gid):
     return ""
 
 
+LADDER_MARGIN = 0.005  # about the CV's standard error (5 folds, per-fold SD ~0.015); smaller gains are noise
+
+
+def ladder_line(g):
+    lad = g.get("ladder") or {}
+    bar = lad.get("bar") if lad.get("bar") is not None else (g.get("best") or {}).get("cv")
+    return (f"WIN CONDITION (ladder; user, 2026-12-20): a 5-fold CV of at least {bar + LADDER_MARGIN:.4f} (bar {bar:.4f} + {LADDER_MARGIN}) "
+            f"is a WIN and raises the bar ({len(lad.get('wins', []))} wins so far). Final target: held-out above 0.90 (check C1). "
+            "Aim for BIG jumps (+0.01 or more): add strong new members (fine-tuned readers, sibling specialists) and stack "
+            "out-of-fold predictions; one-setting tweaks rarely clear the bar.") if bar is not None else ""
+
+
 def note_best(gid, jid, j, tail):
     """Keep wins (user, 2026-12-19: 'make sure it keeps wins and improves on them'): a finished job whose log reports a
     5-fold CV above the best so far saves the model file it ran as the goal's best; the worker builds on that file."""
@@ -518,6 +530,13 @@ def note_best(gid, jid, j, tail):
         g["cv_log"] = g["cv_log"][-40:]
         g["last_cv_round"] = g["round"]
         best = g.get("best") or {}
+        # ladder (user, 2026-12-20: "keep beating the previous until you reach 0.9"): a CV at least LADDER_MARGIN above the
+        # last win is a WIN and raises the bar; smaller gains still update the kept best but are not counted as wins
+        lad = g.setdefault("ladder", {"bar": best.get("cv"), "wins": []})
+        if lad.get("bar") is None or cv >= lad["bar"] + LADDER_MARGIN:
+            lad["wins"].append({"round": g["round"], "job": jid, "cv": cv, "previous_bar": lad.get("bar"), "method": j.get("method") or ""})
+            journal(gid, f"## WIN {len(lad['wins'])} (ladder): 5-fold CV {cv:.4f} beats the bar {lad.get('bar')} by >= {LADDER_MARGIN}; new bar {cv:.4f}")
+            lad["bar"] = cv
         if cv > best.get("cv", -1):
             bd = gdir(gid) / "best"
             bd.mkdir(exist_ok=True)
@@ -1201,6 +1220,7 @@ FIRST TWO TOOL CALLS THIS ROUND (the user's reading rule; code, commands and job
 
 THIS STEP'S OPERATOR (the app's search policy; do this one thing this round): {' - '.join(next_operator(g))}
 
+{ladder_line(g)}
 BEST SO FAR (kept by the app; build on it): {(f"5-fold CV {g['best']['cv']:.4f} from job {g['best']['job']} (round {g['best']['round']}); its exact model file: {g['best']['file']}. Each change must beat this CV. If your change scores lower, copy that file back over the model file before the next idea; never lose the best." ) if g.get('best') else "(no CV recorded yet: run the 5-fold CV of the current model with start_job first)"}
 
 PLAYBOOK FOR THIS GOAL (evolving: the critic edits it each round from what worked and what failed; follow it):
@@ -1271,7 +1291,7 @@ Rules:
         c = self.ask_json(cm, f"""You are the CRITIC in a debate with the worker about a long project. Be skeptical and specific.
 
 GOAL: {g['goal']}
-BEST 5-FOLD CV SO FAR (kept by the app): {(f"{g['best']['cv']:.4f} ({g['best'].get('job')})") if g.get('best') else "none yet"}. Compare a new CV ONLY with
+BEST 5-FOLD CV SO FAR (kept by the app): {(f"{g['best']['cv']:.4f} ({g['best'].get('job')})") if g.get('best') else "none yet"}. {ladder_line(g)} Compare a new CV ONLY with
 this number. Scores quoted in the goal text are older held-out scores of other systems, not CVs. A CV below the best is
 information, not a failure: a new model family is often weaker alone and still helps a blend (user, 2026-12-20).
 CHECKS (the app runs them; results below): {json.dumps([{k: x[k] for k in ('id', 'text', 'pass_if', 'status')} for x in g['checks']], ensure_ascii=False)}
@@ -1348,6 +1368,8 @@ Return JSON:
             # it's the wrong direction"): it resets the stuck count; a new best CV is a gain like a passing check
             new_cv = len(g.get("cv_log") or []) > g.get("cv_n_seen", 0)
             new_best = (g.get("best") or {}).get("cv") not in (None, g.get("best_seen"))
+            n_wins = len((g.get("ladder") or {}).get("wins", []))
+            new_best, g["wins_seen"] = new_best or n_wins > g.get("wins_seen", n_wins), n_wins
             g["cv_n_seen"], g["best_seen"] = len(g.get("cv_log") or []), (g.get("best") or {}).get("cv")
             g["no_progress"] = 0 if (progress != "none" or new_cv) else g["no_progress"] + 1
             # user (2026-12-19): "set introspection to do on no gain over 2 rounds". Gain = a check newly passes or the critic
@@ -1926,7 +1948,7 @@ def efficiency(ev):
 
 LITGATE = {}  # per goal: paper reads and knowledge-tree adds in the current round (literature review gate)
 
-SETTABLE = {"directives": lambda v: [str(x)[:2000] for x in v][-2:], "cv_log": lambda v: [x for x in v if isinstance(x, dict) and "cv" in x][-200:], "stuck_critic": str, "stuck_critic_ctx": int, "task_kinds": lambda v: [s.strip().lower() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()][:8], "env": str, "score_log": lambda v: [x for x in v if isinstance(x, dict)][-200:], "playbook_pinned": list, "offline": bool, "continuous": bool, "app_suggestions": lambda v: [str(x)[:300] for x in v][:20], "suggestion_log": lambda v: [x for x in v if isinstance(x, dict)][-60:], "lit_block": bool, "pre_check": str, "smoke_cmd": str, "model_file": str, "playbook": lambda v: [" ".join(str(x).split())[:200] for x in (v if isinstance(v, list) else str(v).splitlines()) if str(x).strip()][:15], "kg_roots": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()], "model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
+SETTABLE = {"ladder": dict, "directives": lambda v: [str(x)[:2000] for x in v][-2:], "cv_log": lambda v: [x for x in v if isinstance(x, dict) and "cv" in x][-200:], "stuck_critic": str, "stuck_critic_ctx": int, "task_kinds": lambda v: [s.strip().lower() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()][:8], "env": str, "score_log": lambda v: [x for x in v if isinstance(x, dict)][-200:], "playbook_pinned": list, "offline": bool, "continuous": bool, "app_suggestions": lambda v: [str(x)[:300] for x in v][:20], "suggestion_log": lambda v: [x for x in v if isinstance(x, dict)][-60:], "lit_block": bool, "pre_check": str, "smoke_cmd": str, "model_file": str, "playbook": lambda v: [" ".join(str(x).split())[:200] for x in (v if isinstance(v, list) else str(v).splitlines()) if str(x).strip()][:15], "kg_roots": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()], "model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
 
 
 def edit_goal(gid, goal=None, checks=None, protect=None, env=None, settings=None):
