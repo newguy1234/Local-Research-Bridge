@@ -1657,6 +1657,8 @@ class H(BaseHTTPRequestHandler):
                     return self.send(200, {"ok": True, "status": goals.restore_goal(body["id"])})
                 if act == "say":
                     return self.send(200, {"ok": True, "note": goals.say(body["id"], body["text"], sys.modules[__name__])})
+                if act == "change":  # accept or reject the critic's proposed goal change
+                    return self.send(200, {"ok": True, "change": goals.decide_change(body["id"], bool(body.get("accept")))})
                 if act == "overseer":
                     return self.send(200, {"ok": True, "status": goals.set_overseer(body["id"], body.get("model", ""))})
             except Exception as e:

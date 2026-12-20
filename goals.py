@@ -36,6 +36,7 @@ from pathlib import Path
 
 import guard
 import goal_recovery as recovery
+import goal_template as gt
 import platform_util as plat
 import workbench
 
@@ -200,7 +201,7 @@ def create(goal, project, model, critic_model="", overseer_model="auto", hours=0
          "deadline": (datetime.now() + timedelta(hours=hours)).isoformat(timespec="seconds") if hours > 0 else None,
          "status": "queued", "round": 0, "checks": [], "protect": [], "protected": {}, "plan": [], "next": "",
          "objections": [], "notes": [], "inbox": [], "jobs": {}, "waiting": None, "no_progress": 0,
-         "tried_models": [model], "why": "", "replan_note": ""}
+         "tried_models": [model], "why": "", "replan_note": "", "template": gt.blank(goal, hours), "tasks": []}
     save(g)
     journal(gid, f"# Goal {gid}\n\n{g['goal']}\n\nProject: {project} · worker: {model} · critic: {g['critic_model']} · "
                  f"job overseer: {g['overseer_model'] or 'rules only'} (CPU) · time: " + (f"{hours:g} h" if hours > 0 else "until it wins"))
@@ -979,7 +980,7 @@ outline=true first for big ones), (2) run the existing evaluation scripts once i
 {('The user commented on the last proposal: ' + comment) if comment else ''}
 Then propose:
 1. CHECKS: 2 to 6 checks that together prove the goal is reached. For each: a command the app will run itself in the
-   project folder, in WINDOWS POWERSHELL (no grep, wc, head, &&: use python or Select-String), with the project's Python
+   project folder, in """ + ("WINDOWS POWERSHELL (no grep, wc, head, &&: use python or Select-String)" if plat.IS_WIN else "BASH on macOS/Linux") + """, with the project's Python
    on PATH, and what its output must show to pass (a number, a threshold, exit code 0). A check needing more than one
    Python statement goes in a small script under checks/ (e.g. checks/check_mean.py, written by you now, read-only
    afterwards) and the command runs it: python checks/check_mean.py. A check must not be passable by printing text: it must run the real evaluation on the
@@ -989,8 +990,13 @@ Then propose:
 3. PLAN: ordered steps, smallest useful step first.
 Never train anything while planning (commands are cut off after 3 minutes).""", max_minutes=25, max_steps=35, ev_log=ev, cmd_cap_s=180)
         draft = self.ask_json(g["model"], f"""Turn this planning note into JSON:
-{{"checks": [{{"text": "what it proves", "verify": "PowerShell command the app runs in the project folder", "pass_if": "what the output must show"}}],
- "protect": ["project-relative path", ...], "plan": ["step", ...]}}
+{{"checks": [{{"text": "what it proves", "verify": "{plat.SHELL_NAME} command the app runs in the project folder", "pass_if": "what the output must show"}}],
+ "protect": ["project-relative path", ...], "plan": ["step", ...],
+ "template": {{"objective": "the goal restated precisely", "success_criteria": ["observable condition", ...],
+   "deliverables": ["what exists at the end"], "constraints": ["limits, what must not change"], "assumptions": ["..."], "risks": ["..."],
+   "metric": {{"name": "the main number, if the goal has one, else omit metric", "direction": "max or min", "initial": null, "target": number, "unit": ""}}}},
+ "tasks": [{{"title": "subtask", "depends_on": [numbers of earlier tasks], "impact": 1-5, "feasibility": 1-5, "cost": 1-5, "check": "C1.. it moves, or empty"}}]}}
+Use 3 to 12 tasks, smallest useful first; a task depends only on earlier ones.
 
 GOAL: {g['goal']}
 
@@ -1018,6 +1024,8 @@ PROPOSED: {json.dumps({'checks': checks, 'protect': draft.get('protect') or []},
             g = load(gid)
             g["proposal"] = {"checks": [{"text": c["text"], "verify": c["verify"], "pass_if": c.get("pass_if", "exit code 0"), "dry_run": c.get("dry_run", "")} for c in final],
                              "protect": protect, "plan": [str(p) for p in (draft.get("plan") or [])][:12],
+                             "template": gt.normalize(draft.get("template"), g["goal"], g.get("hours") or 0),
+                             "tasks": gt.make_tasks(draft.get("tasks"), len(final)),
                              "objections": [str(o) for o in crit.get("objections") or []]}
             g["status"] = "awaiting_approval"
             save(g)
@@ -1157,6 +1165,12 @@ Return JSON: {{"checks": [{{"id": "C1", "pass": true or false, "evidence": "exac
             started = auto_cv(g)
             if started.startswith("Job "):
                 g = load(gid)
+            if not g.get("tasks") and g.get("plan"):  # goals from before the task board
+                g["tasks"] = gt.from_plan(g["plan"])
+            if not g.get("template"):
+                g["template"] = gt.normalize(None, g["goal"], g.get("hours") or 0)
+            gt.mark_verified(g)
+            active = gt.start_round(g)
             inbox, g["inbox"] = g["inbox"], []
             if inbox:  # the newest two instructions stay in every brief until newer ones replace them
                 g["directives"] = (g.get("directives", []) + inbox)[-2:]
@@ -1240,15 +1254,14 @@ CRITIC'S OBJECTIONS FROM THE LAST ROUND (answer each: fix it, or show output pro
 LESSONS FROM PAST HACKATHONS OF THIS KIND (what worked and failed before; do not repeat a failed one):
 {lessons_block(g.get('task_kinds'), 8)}
 
-CV RESULTS SO FAR (every measured model, newest last; never re-run a row, build on the best):
-{chr(10).join(f"- r{x['round']} {x['method']}: CV {x['cv']:.4f}" for x in (g.get('cv_log') or [])[-10:]) or '(none yet)'}
+{('CV RESULTS SO FAR (every measured model, newest last; never re-run a row, build on the best):' + chr(10) + (chr(10).join(f"- r{x['round']} {x['method']}: CV {x['cv']:.4f}" for x in (g.get('cv_log') or [])[-10:]) or '(none yet)')) if (g.get('model_file') or g.get('cv_log')) else ''}
 
 FIRST TWO TOOL CALLS THIS ROUND (the user's reading rule; code, commands and jobs stay locked until both are done): (1) search_papers with a query about this step, (2) read_paper on one result you have not read yet. Then do the operator below.
 
 THIS STEP'S OPERATOR (the app's search policy; do this one thing this round): {' - '.join(next_operator(g))}
 
 {ladder_line(g)}
-BEST SO FAR (kept by the app; build on it): {(f"5-fold CV {g['best']['cv']:.4f} from job {g['best']['job']} (round {g['best']['round']}); its exact model file: {g['best']['file']}. Each change must beat this CV. If your change scores lower, copy that file back over the model file before the next idea; never lose the best." ) if g.get('best') else "(no CV recorded yet: run the 5-fold CV of the current model with start_job first)"}
+{'' if not (g.get('model_file') or g.get('best')) else 'BEST SO FAR (kept by the app; build on it): '}{'' if not (g.get('model_file') or g.get('best')) else ((f"5-fold CV {g['best']['cv']:.4f} from job {g['best']['job']} (round {g['best']['round']}); its exact model file: {g['best']['file']}. Each change must beat this CV. If your change scores lower, copy that file back over the model file before the next idea; never lose the best." ) if g.get('best') else "(no CV recorded yet: run the 5-fold CV of the current model with start_job first)")}
 
 PLAYBOOK FOR THIS GOAL (evolving: the critic edits it each round from what worked and what failed; follow it):
 {playbook}
@@ -1259,6 +1272,10 @@ KNOWLEDGE TREE (field > subfield > method/claim/paper > our measured results; kg
 ALREADY TRIED (never repeat one of these, and never repeat its mistake; change something real such as the model, features,
 data or inputs, or build on a win; say in your report how this round differs):
 {tried}
+
+TASK BOARD (the app picks the most valuable ready task; [x] done, [>] active, [!] blocked, [-] failed):
+{gt.board_text(g.get('tasks') or [])}
+ACTIVE TASK: {(active['id'] + ' ' + active['title']) if active else '(none ready: unblock a task or work on an open check)'}
 
 {lit}THIS ROUND: {g['next']}
 
@@ -1363,6 +1380,11 @@ Return JSON:
  "playbook_edits": {{"add": ["at most 2 short rules (under 200 chars) for how the worker should THINK and WORK on THIS goal, learned from this round's evidence"], "drop": [numbers of current playbook rules that proved wrong or useless], "why": "one line"}},
  "app_friction": "ONE concrete, small change to the APP (its tools or rules, not the worker's code) that would have saved the most time this round, or 'none'. Lean only: no new features for their own sake",
  "lessons": [{{"lesson": "at most 2 general rules for ANY hackathon of this kind (no file names of this goal), only if this round's evidence shows them", "evidence": "the number or round that shows it", "verdict": "worked or failed"}}],
+ "task_updates": [{{"id": "T3", "status": "done | blocked | failed | pending", "evidence": "for done: a short exact quote from the outputs above that shows it"}}],
+ "add_tasks": [{{"title": "a new subtask this round revealed", "depends_on": ["T2"], "impact": 1-5, "feasibility": 1-5, "cost": 1-5}}],
+ "drop_tasks": ["T5 only if it is no longer useful"],
+ "metric": {{"value": "the goal metric's number this round, only if an output above shows it, else null", "quote": "the exact output text containing it"}},
+ "goal_change": {{"objective": "only if the goal should change SLIGHTLY (clearer, or proven impossible as written), else empty", "add_criteria": [], "metric_target": null, "why": "evidence; the user must approve"}},
  "next": "the single most useful next step"}}""", system=role_prompt(g, "critic"), ctx_cap=CRITIC_CTX, ctx_force=cctx)
         suspect = c.get("integrity") == "suspect" or bool(restored)
         PHASE[gid] = "judge"
@@ -1385,6 +1407,18 @@ Return JSON:
             obj += [f"Check {cid} still fails: {why}" for cid, why in failed][:6]
             g["objections"] = obj
             g["next"] = str(c.get("next") or g["next"])
+            seen = "\n".join(evidence) + "\n" + "\n".join(out for _, out in results.values()) + "\n" + report
+            tlog = gt.apply_updates(g, c.get("task_updates"), seen, c.get("add_tasks"), c.get("drop_tasks"))
+            gt.mark_verified(g)
+            mc = c.get("metric") if isinstance(c.get("metric"), dict) else {}
+            got_metric = not suspect and gt.record_metric(g, mc.get("value"), mc.get("quote"), seen, r)
+            change = None if suspect or g.get("pending_change") else gt.propose_change(g, c.get("goal_change"), r)
+            g.setdefault("iterations", []).append({"round": r, "task": g.get("active_task", ""), "progress": progress,
+                                                   "passed": [x for x, _ in passed], "suspect": suspect, "tasks": tlog,
+                                                   "metric": (g["metric_history"][-1]["value"] if got_metric else None),
+                                                   "attempt": str(c.get("attempt") or "")[:300], "outcome": str(c.get("outcome") or "")[:300],
+                                                   "t": datetime.now().isoformat(timespec="seconds")})
+            del g["iterations"][:-300]
             if c.get("summary"):
                 g["notes"] = (g["notes"] + [f"(r{r}) {c['summary']}"])[-24:]
             # user (2026-12-18): "make sure you don't repeat mistakes": every attempt and its outcome stays in the brief
@@ -1777,6 +1811,9 @@ def approve(gid, checks, protect, plan=None):
         g["protect"] = [str(p).strip().lstrip("./\\") for p in protect if str(p).strip()]
         g["plan"] = [str(p) for p in (plan if plan is not None else (g.get("proposal") or {}).get("plan") or [])]
         g["next"] = g["plan"][0] if g["plan"] else "Start on the first check."
+        prop = g.get("proposal") or {}
+        g["template"] = gt.normalize(prop.get("template") or g.get("template"), g["goal"], g.get("hours") or 0)
+        g["tasks"] = prop.get("tasks") or gt.from_plan(g["plan"])
         g["protected"] = {}
         lock_files(g)
         g["status"], g["round"] = "queued", max(1, g["round"])
@@ -2077,7 +2114,8 @@ def detail(gid, since=0):
                      re.findall(r"fold (\d+): balanced accuracy (\d?\.\d+)", _tail(jb["log"], 60000))]
             folds = folds or [{"job": jid, "fold": None, "score": None}]
             break
-    return {"goal": g, "journal": j.read_text(encoding="utf-8") if j.exists() else "", "live": live[-120:], "node": node or g["status"], "cv_live": folds}
+    return {"progress": gt.progress(g), "metric": gt.metric_summary(g), "template_gaps": gt.missing(g.get("template") or {}),
+            "goal": g, "journal": j.read_text(encoding="utf-8") if j.exists() else "", "live": live[-120:], "node": node or g["status"], "cv_live": folds}
 
 
 def delete_goal(gid):
@@ -2118,3 +2156,15 @@ def deleted_goals():
         except (OSError, ValueError):
             pass
     return out
+
+
+def decide_change(gid, accept):
+    """You accept or reject the critic's proposed change to the goal."""
+    with _lock:
+        g = load(gid)
+        rec = gt.decide_change(g, accept)
+        save(g)
+    if rec:
+        journal(gid, f"- **you {rec['decision']} the critic's goal change** (round {rec['round']}): {rec.get('objective') or ''} "
+                     f"{'; criteria +' + str(rec['add_criteria']) if rec.get('add_criteria') else ''}{'; target ' + str(rec['metric_target']) if rec.get('metric_target') is not None else ''} — why: {rec['why']}")
+    return rec
