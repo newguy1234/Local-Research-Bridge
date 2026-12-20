@@ -168,6 +168,13 @@
 .grounds{display:flex;flex-wrap:wrap;gap:3px;margin:6px 0}
 .grounds span{width:18px;height:18px;border-radius:4px;font:10px system-ui;display:flex;align-items:center;justify-content:center;color:#111;cursor:default}
 .gchk{margin:3px 0}.gchk code{font-size:11.5px}
+.gd-cards{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}.gd-card{border:1px solid #3a3a37;border-radius:8px;padding:6px 10px;min-width:110px}
+.gd-card b{display:block;font-size:17px}.gd-bar{height:10px;background:#2c2c2a;border-radius:5px;overflow:hidden;margin:4px 0}
+.gd-bar i{display:block;height:100%;background:#d97757}.gd-kan{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin:6px 0}
+.gd-col{border:1px solid #3a3a37;border-radius:8px;padding:4px 6px;min-height:40px}.gd-col h4{margin:2px 0 4px;font-size:12px;opacity:.8}
+.gd-t{background:#262624;border-radius:6px;padding:3px 6px;margin:3px 0;font-size:12px}.gd-t.v{border-left:3px solid #5b9a5b}
+.gd-alert{border:1px solid #d97757;border-radius:8px;padding:8px;margin:6px 0}.gd-tpl{display:grid;grid-template-columns:1fr 1fr;gap:4px 16px;font-size:12.5px}
+.gd-it{cursor:pointer}.gd-it:hover{background:#262624}
 .gedit textarea{width:100%;min-height:44px}
 </style>
 </head>
@@ -859,6 +866,56 @@ const GN = {queue:[60,40,'queued'], plan:[180,40,'plan + critic'], approve:[320,
 const GE = [['queue','plan'],['plan','approve'],['approve','worker'],['worker','checks'],['checks','critic'],['critic','judge'],
   ['judge','won','all pass ×2'],['judge','worker','next round',1],['judge','replan','2 failed rounds'],['replan','switch','every 4: new model'],
   ['switch','worker','',1],['replan','worker','new plan',1],['worker','job','start_job + wait_job'],['job','over',''],['over','job','',1],['job','checks','wake']];
+function gDash(d) {  // live dashboard: only numbers the app measured or the critic backed with output it saw
+  const g = d.goal, pr = d.progress || {}, it = g.iterations || [], tasks = g.tasks || [];
+  const ok = it.filter(x => x.progress === 'good' || (x.passed||[]).length).length, bad = it.filter(x => x.progress === 'none' || x.suspect).length;
+  const active = tasks.find(t => t.status === 'active');
+  const frac = pr.fraction == null ? null : Math.round(pr.fraction * 100);
+  let h = '';
+  if (g.status === 'blocked') h += `<div class="gd-alert"><b>Blocked.</b> ${esc(g.blocked_reason||'')} <button class="b" onclick="gCtl('resume')">Resume after fixing</button></div>`;
+  if (g.pending_change) { const c = g.pending_change;
+    h += `<div class="gd-alert"><b>The critic proposes a change to the goal</b> (round ${c.round}). Nothing changes unless you accept.<br>
+      ${c.objective ? 'New objective: <i>' + esc(c.objective) + '</i><br>' : ''}${(c.add_criteria||[]).length ? 'Add criteria: ' + c.add_criteria.map(esc).join(' · ') + '<br>' : ''}${c.metric_target != null ? 'New target: ' + c.metric_target + '<br>' : ''}
+      <span class="k">Why: ${esc(c.why)}</span><div class="row"><button class="b" onclick="gChange(true)">Accept</button> <button class="b" onclick="gChange(false)">Reject</button></div></div>`; }
+  h += `<div class="gd-cards">
+    <div class="gd-card"><span class="k">status</span><b>${esc(g.status)}</b></div>
+    <div class="gd-card"><span class="k">phase</span><b>${esc(d.node||'-')}</b></div>
+    <div class="gd-card"><span class="k">round</span><b>${g.round||0}</b></div>
+    <div class="gd-card"><span class="k">active task</span><b style="font-size:13px">${active ? esc(active.id + ' ' + active.title.slice(0,40)) : '-'}</b></div>
+    <div class="gd-card"><span class="k">rounds with gain / none</span><b>${ok} / ${bad}</b><span class="k">${it.length ? Math.round(100*ok/it.length) + '% success' : 'no rounds yet'}</span></div>
+    <div class="gd-card"><span class="k">errors (recovered)</span><b>${(g.recovery?.history||[]).length}</b><span class="k">${esc(g.recovery?.class||'')}</span></div></div>`;
+  h += `<div class="k">Progress (${pr.basis === 'checks' ? `${pr.checks_met} of ${pr.checks} checks passed, run by the app` : pr.basis === 'tasks' ? `${pr.tasks_done} of ${pr.tasks} tasks done, ${pr.tasks_verified} verified` : 'no checks or tasks yet'})</div>`
+    + (frac == null ? '' : `<div class="gd-bar"><i style="width:${frac}%"></i></div>`);
+  const m = d.metric;
+  if (m) h += gMetric(m);
+  const tp = (g.status === 'awaiting_approval' && g.proposal?.template) || g.template;
+  if (tp) h += `<details${g.status==='awaiting_approval'?' open':''}><summary><b>Goal template</b>${(d.template_gaps||[]).length ? ' <span class="k">· missing: ' + d.template_gaps.map(esc).join(', ') + '</span>' : ''}</summary><div class="gd-tpl">
+    <div><b>Objective</b><br>${esc(tp.objective||'')}</div><div><b>Success criteria</b><br>${(tp.success_criteria||[]).map(x=>'• '+esc(x)).join('<br>')||'-'}</div>
+    <div><b>Deliverables</b><br>${(tp.deliverables||[]).map(x=>'• '+esc(x)).join('<br>')||'-'}</div><div><b>Constraints</b><br>${(tp.constraints||[]).map(x=>'• '+esc(x)).join('<br>')||'-'}</div>
+    <div><b>Risks</b><br>${(tp.risks||[]).map(x=>'• '+esc(x)).join('<br>')||'-'}</div><div><b>Metric</b><br>${tp.metric ? esc(`${tp.metric.name} (${tp.metric.direction}) · start ${tp.metric.initial ?? '?'} · target ${tp.metric.target ?? '?'}`) : 'none: progress is milestones verified'}</div></div></details>`;
+  if (tasks.length) {
+    const cols = [['pending','Pending'],['active','Active'],['blocked','Blocked'],['failed','Failed'],['done','Done']];
+    h += '<h3>Task board</h3><div class="gd-kan">' + cols.map(([s, n]) => `<div class="gd-col"><h4>${n} (${tasks.filter(t=>t.status===s).length})</h4>` +
+      tasks.filter(t => t.status === s).map(t => `<div class="gd-t ${t.verified?'v':''}" title="${esc((t.evidence||'') + (t.depends_on.length ? ' · needs ' + t.depends_on.join(', ') : ''))}"><b>${esc(t.id)}</b> ${esc(t.title)}<br><span class="k">${t.verified?'✔ verified':t.status==='done'?'done (critic, with evidence)':t.attempts?'attempted '+t.attempts+'x':'not tried'}${t.check?' · '+esc(t.check):''} · impact ${t.impact}</span></div>`).join('') + '</div>').join('') + '</div>';
+  }
+  if (it.length) h += '<h3>Iterations</h3>' + it.slice(-25).reverse().map(x => `<details class="gd-it"><summary>r${x.round} · ${esc(x.task||'-')} · ${esc(x.progress)}${(x.passed||[]).length?' · passed '+x.passed.join(','):''}${x.suspect?' · ⚠ suspect':''}${x.metric!=null?' · metric '+x.metric:''}</summary>
+      <div class="k">tried: ${esc(x.attempt||'')}<br>result: ${esc(x.outcome||'')}<br>tasks: ${esc((x.tasks||[]).join('; ')||'-')}</div></details>`).join('');
+  return h;
+}
+function gMetric(m) {  // initial, best, target and every measured value; nothing interpolated or estimated
+  const hs = m.history || [], W = 560, H = 150, P = 28;
+  if (!hs.length) return `<div class="k">Metric ${esc(m.name)}: no measured value yet (target ${m.target ?? '?'})</div>`;
+  const vals = hs.map(x => x.value).concat([m.target, m.initial].filter(v => v != null));
+  let lo = Math.min(...vals), hi = Math.max(...vals); if (hi === lo) { hi += 1; lo -= 1; }
+  const X = i => P + (W - 2*P) * (hs.length === 1 ? 0.5 : i / (hs.length - 1)), Y = v => H - P - (H - 2*P) * (v - lo) / (hi - lo);
+  const pts = hs.map((x, i) => `${X(i)},${Y(x.value)}`).join(' ');
+  const line = (v, c, lab) => v == null ? '' : `<line x1="${P}" x2="${W-P}" y1="${Y(v)}" y2="${Y(v)}" stroke="${c}" stroke-dasharray="4 3"/><text x="${W-P+2}" y="${Y(v)+4}" fill="${c}" font-size="10">${lab}</text>`;
+  const last = hs[hs.length-1].value, d = m.per_round_delta || [];
+  return `<h3>${esc(m.name)} <span class="k">start ${m.initial ?? '?'} · current ${last} · best ${m.best} · target ${m.target ?? '?'}${d.length ? ' · last change ' + (d[d.length-1] > 0 ? '+' : '') + d[d.length-1] : ''}${m.reached ? ' · target reached' : ''}</span></h3>
+    <svg viewBox="0 0 ${W+30} ${H}" style="width:100%;max-width:640px">${line(m.target,'#5b9a5b','target')}${line(m.initial,'#888','start')}
+    <polyline points="${pts}" fill="none" stroke="#d97757" stroke-width="2"/>${hs.map((x,i)=>`<circle cx="${X(i)}" cy="${Y(x.value)}" r="3.5" fill="#d97757"><title>round ${x.round}: ${x.value}\n${x.quote}</title></circle>`).join('')}</svg>`;
+}
+async function gChange(accept) { const r = await post('/api/goals/change', {id:gCur, accept}); if (r.error) alert(r.error); gOpen(gCur); }
 function gGraph(node) {
   const W = 110, H = 34, ctr = k => GN[k];
   let edges = GE.map(([a,b,l,back]) => { const [x1,y1] = ctr(a), [x2,y2] = ctr(b); let d;
@@ -964,7 +1021,7 @@ async function gOpen(id) {
   gEditing = g.status === 'awaiting_approval' ? id : null;
   const active = ['planning','running','waiting_job','queued'].includes(g.status);
   let h = `<h3>${esc(g.status)} · round ${g.round} · worker ${esc(g.model)} · critic ${esc(g.critic_model)} · overseer ${esc(g.overseer_model||'rules only')}${g.deadline?' · until '+esc(g.deadline.replace('T',' ')):' · no time limit'}</h3>
-    <div class="k" style="margin-bottom:4px">${esc(g.goal)}</div>` + gGraph(d.node) + gScores(g, d.cv_live) + gRounds(g.history) + gTree(g) + gEff(g) +
+    <div class="k" style="margin-bottom:4px">${esc(g.goal)}</div>` + gDash(d) + gGraph(d.node) + gScores(g, d.cv_live) + gRounds(g.history) + gTree(g) + gEff(g) +
     `<div class="row">${active?`<button class="b" onclick="gCtl('pause')">Pause</button> <button class="b" onclick="gCtl('stop')">Stop</button>`:`<button class="b" onclick="gCtl('resume')">Resume</button>`}
      <input id="gSay" type="text" placeholder="instruction for the worker (read at its next step)" style="flex:1"><button class="b" onclick="gSay()">Send</button>
      <button class="b" onclick="gEditOpen()">Edit</button> <button class="b" onclick="gDelete()">Delete</button></div>
@@ -978,6 +1035,7 @@ async function gOpen(id) {
       <button class="b" onclick="document.getElementById('gChecks').insertAdjacentHTML('beforeend', gCheckRow({},Date.now()))">+ check</button>
       <div class="row">protected paths (one per line):</div><div class="gedit"><textarea id="gProt">${esc((pr.protect||[]).join('\n'))}</textarea></div>
       <div class="k">Plan: ${(pr.plan||[]).map((x,i) => (i+1)+'. '+esc(x)).join(' ')}</div>
+      ${(pr.tasks||[]).length ? '<div class="k">Task board after approval: ' + pr.tasks.map(t => esc(t.id + ' ' + t.title + (t.depends_on.length ? ' (after ' + t.depends_on.join(',') + ')' : ''))).join(' · ') + '</div>' : ''}
       <div class="row"><button class="b" onclick="gApprove()">Approve and start</button> <input id="gRe" type="text" placeholder="or: what to change, then ask for a new proposal" style="flex:1"><button class="b" onclick="gCtl('replan', $('gRe').value)">New proposal</button></div>`;
   } else if (g.checks?.length) {
     h += '<h3>Checks (run by the app)</h3>' + g.checks.map(c => `<div class="gchk">${c.status==='met'?'✅':'⬜'} <b>${esc(c.id)}</b> ${esc(c.text)}<br><span class="k">runs <code>${esc(c.verify)}</code> · passes if ${esc(c.pass_if)}${c.evidence?' · evidence: <code>'+esc(c.evidence.slice(0,200))+'</code>':''}</span></div>`).join('')
