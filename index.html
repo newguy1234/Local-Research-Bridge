@@ -204,6 +204,9 @@
 
 <section id="libView" class="view"><div class="wrap">
   <div class="row"><input id="libQ" type="text" style="flex:1" placeholder="Search the paper library (titles, summaries, findings, PDF text if read)"><button class="b" onclick="lib()">Search</button></div>
+  <h3>Study <span class="k">(reads the whole paper or web page, every page, then bullet points or a step-by-step teacher)</span></h3>
+  <div class="row"><input id="stRef" type="text" style="flex:1" placeholder="library id, arXiv id (2307.03172), PDF path, or a web page URL"><button class="b" onclick="study($('stRef').value)">Bullet points</button><button class="b" onclick="teach($('stRef').value)">Teach me</button></div>
+  <div id="stOut"></div>
   <div id="libOut" class="k">Showing the newest papers.</div>
 </div></section>
 
@@ -610,9 +613,31 @@ async function lib() {
   const qq = $('libQ').value.trim(); $('libOut').dataset.done = 1;
   const ps = await (await fetch('/api/papers' + (qq ? '?q=' + encodeURIComponent(qq) : ''))).json();
   $('libOut').innerHTML = ps.map(p => `<div class="card"><div class="ti">${esc(p.title)} <span class="k">${esc(p.year||'')}</span></div><div class="su">${esc(p.authors)} · <span class="tag">${esc(p.id)}</span></div><div class="su">${esc(p.summary)}</div>
-    <div class="row">${p.pdf ? `<button class="b" onclick="window.open('/api/pdf?id=${encodeURIComponent(p.id)}')">Open PDF</button>` : '<span class="k">no PDF</span>'}<button class="b" onclick='askAbout(${JSON.stringify(p.id)})'>Ask about it</button></div></div>`).join('') || 'No matches.';
+    <div class="row">${p.pdf ? `<button class="b" onclick="window.open('/api/pdf?id=${encodeURIComponent(p.id)}')">Open PDF</button>` : '<span class="k">no PDF</span>'}<button class="b" onclick='askAbout(${JSON.stringify(p.id)})'>Ask about it</button>${p.pdf ? `<button class="b" onclick='study(${JSON.stringify(p.id)})'>Bullet points</button><button class="b" onclick='teach(${JSON.stringify(p.id)})'>Teach me</button>` : ''}</div></div>`).join('') || 'No matches.';
 }
 $('libQ').addEventListener('keydown', e => { if (e.key==='Enter') lib(); });
+async function study(ref) {  // whole-source digest as bullet points; every page is read and the count is shown
+  ref = (ref || '').trim(); if (!ref) return; $('stRef').value = ref; window.scrollTo(0, 0);
+  $('stOut').innerHTML = '<div class="k">✻ reading the whole source…</div>';
+  const r = await fetch('/api/study/digest', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ref, model:S.model, lang:S.lang})});
+  const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
+  for (;;) { const {done, value} = await rd.read(); if (done) break; buf += dec.decode(value, {stream:true});
+    let i; while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); if (!line.trim()) continue; const e = JSON.parse(line);
+      if (e.type === 'info') $('stOut').innerHTML = `<div class="k">✻ ${esc(e.text)}</div>`;
+      if (e.type === 'error') $('stOut').innerHTML = `<div class="err">${esc(e.text)}</div>`;
+      if (e.type === 'digest') { const d = e.digest;
+        $('stOut').innerHTML = `<div class="card"><div class="md">${md(e.markdown)}</div>
+          ${(d.glossary||[]).length ? '<details><summary>Glossary</summary>' + d.glossary.map(g => `<div><b>${esc(g.term)}</b>: ${esc(g.meaning||'')}</div>`).join('') + '</details>' : ''}
+          ${(d.open_questions||[]).length ? '<details><summary>Open questions</summary>' + d.open_questions.map(x => '<div>• ' + esc(x) + '</div>').join('') + '</details>' : ''}
+          <div class="row"><button class="b" onclick='teach(${JSON.stringify(ref)})'>Teach me this</button></div></div>`; } } }
+}
+function teach(ref) {  // the paper or website teacher in the chat
+  ref = (ref || '').trim(); if (!ref) return;
+  const sk = /^https?:/i.test(ref) && !/\.pdf($|\?)|arxiv\.org\/pdf/i.test(ref) ? 'website-teacher' : 'paper-teacher';
+  S.skills = [...new Set([...S.skills.filter(x => !/-teacher$/.test(x)), sk])]; save();
+  document.querySelector('#tabs button').click();
+  send(`Teach me this ${sk === 'website-teacher' ? 'web page' : 'paper'}: ${ref}`);
+}
 function askAbout(id) { document.querySelector('#tabs button').click(); q.value = `Read paper ${id} and summarise its method, data and main results, citing the text.`; q.focus(); }
 
 let atLast = null;

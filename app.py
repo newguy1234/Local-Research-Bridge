@@ -38,6 +38,7 @@ import goals
 from mcp_client import MCPHub
 import platform_util as plat
 import updater
+import study
 from urllib.parse import parse_qs, urlparse
 
 HERE = Path(__file__).resolve().parent
@@ -545,6 +546,14 @@ def run_tool(name, args, opts):
             if sk:
                 skillmod.record_use(sk["name"])
             return f"Skill {sk['name']}:\n{sk['body']}" if sk else "No such skill. Available: " + ", ".join(skillmod.load())
+        if name == "study_source":
+            ref = str(a.get("ref") or a.get("path") or a.get("id") or "").strip()
+            if ref.lower().endswith(".pdf") and not study.is_url(ref):
+                ok, why = guard.can_read(ref, store.folders)
+                if not ok:
+                    return "Refused: " + why
+            d = study.digest(sys.modules[__name__], ref, opts.get("model") or DEFAULT_MODEL, emit, resolve_pdf, opts.get("_lang", ""))
+            return study.teacher_brief(d)
         if name == "paper_reader":
             ref = str(a.get("path") or a.get("paper") or a.get("id") or "").strip()
             if not ref:
@@ -1042,6 +1051,12 @@ def note_usage(d, ctx=0):
             USAGE["last_ctx_used"], USAGE["last_ctx"] = int(d.get("prompt_eval_count") or 0) + int(d.get("eval_count") or 0), int(ctx)
 
 
+def resolve_pdf(ref):
+    """Library or arXiv id -> its PDF in the library, or ''."""
+    r = store.records.get(ref) or next((v for k, v in store.records.items() if ref.lower() in k.lower()), None)
+    return r.get("library_pdf") if r and r.get("library_pdf") and Path(r["library_pdf"]).exists() else ""
+
+
 def installed_models():
     try:
         return [m["name"] for m in get("/api/tags")["models"]]
@@ -1094,7 +1109,7 @@ def chat(body, emit):
     opts["model"] = model
     sk = skillmod.load()
     use_tools = level["tools"] and opts.get("tools", True)
-    tools = (BUILTIN + reader.TOOLS + discover.TOOLS + library_graph.TOOLS + [SKILL_TOOL] + memory.TOOLS + tasks.TOOLS + [t for t in route_tools(body["messages"], opts, level) if t not in tasks.TOOLS] + (browser.TOOLS if opts.get("browser") else [])
+    tools = (BUILTIN + reader.TOOLS + study.TOOLS + discover.TOOLS + library_graph.TOOLS + [SKILL_TOOL] + memory.TOOLS + tasks.TOOLS + [t for t in route_tools(body["messages"], opts, level) if t not in tasks.TOOLS] + (browser.TOOLS if opts.get("browser") else [])
              + (CODE_TOOLS + workbench.TOOLS + [SELF_TOOL] if opts.get("code") else []) + (goals.TOOLS if opts.get("_goal") else [])
              + ([CLAUDE_TOOL] if opts.get("claude") else []) + hub.ollama_tools()) if use_tools else []
     opts["_emit"] = emit
@@ -1812,6 +1827,26 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, json.loads(json.dumps(r, default=str)))
             except Exception as e:
                 return self.send(500, {"error": f"{type(e).__name__}: {e}"})
+        if self.path == "/api/study/digest":  # whole-paper / web-page digest, streamed as progress lines then the digest
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.end_headers()
+
+            def emit(ev):
+                self.wfile.write((json.dumps(ev, ensure_ascii=False) + "\n").encode())
+                self.wfile.flush()
+            try:
+                ref = str(body.get("ref") or "").strip()
+                if ref.lower().endswith(".pdf") and not study.is_url(ref):
+                    ok, why = guard.can_read(ref, store.folders)
+                    if not ok:
+                        raise PermissionError(why)
+                model = resolve_model(body.get("model") or DEFAULT_MODEL, emit)
+                d = study.digest(sys.modules[__name__], ref, model, emit, resolve_pdf, body.get("lang") if body.get("lang") not in (None, "auto", "en") else "")
+                emit({"type": "digest", "digest": d, "markdown": study.bullets_md(d)})
+            except Exception as e:
+                emit({"type": "error", "text": f"{type(e).__name__}: {e}"})
+            return
         if self.path == "/api/ollama/pull":
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
