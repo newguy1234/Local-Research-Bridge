@@ -27,7 +27,10 @@ if not up():
     py = plat.python_of(sys.executable)
     env = dict(os.environ, BRIDGE_HEADLESS="1" if "--headless" in sys.argv else "0")
     if plat.IS_WIN:
-        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        # No DETACHED_PROCESS: with it the venv's python.exe redirector has no console, so the real interpreter
+        # it starts gets a new, visible one (an empty Windows Terminal). CREATE_NO_WINDOW alone gives the server
+        # a windowless console that its own children (python, PowerShell) share.
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
         subprocess.Popen([str(py), str(HERE / "app.py")], cwd=str(HERE), stdout=log, stderr=log, creationflags=flags, env=env)
     else:  # its own session, so it keeps running after this window closes
         subprocess.Popen([str(py), str(HERE / "app.py")], cwd=str(HERE), stdout=log, stderr=log, start_new_session=True, env=env)
