@@ -1205,6 +1205,9 @@ Rules:
         c = self.ask_json(cm, f"""You are the CRITIC in a debate with the worker about a long project. Be skeptical and specific.
 
 GOAL: {g['goal']}
+BEST 5-FOLD CV SO FAR (kept by the app): {(f"{g['best']['cv']:.4f} ({g['best'].get('job')})") if g.get('best') else "none yet"}. Compare a new CV ONLY with
+this number. Scores quoted in the goal text are older held-out scores of other systems, not CVs. A CV below the best is
+information, not a failure: a new model family is often weaker alone and still helps a blend (user, 2026-12-20).
 CHECKS (the app runs them; results below): {json.dumps([{k: x[k] for k in ('id', 'text', 'pass_if', 'status')} for x in g['checks']], ensure_ascii=False)}
 
 CURRENT RULES PER STEP (improve EVERY step via step_edits: what would have made the planner, literature review, your own critique, the judge or introspection better this round?):
