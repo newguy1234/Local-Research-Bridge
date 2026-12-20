@@ -284,6 +284,66 @@ def _tail(path, n=3000):
         return ""
 
 
+HF_HUB = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "hub"
+
+
+def cached_models():
+    """Hugging Face models whose weights are really on disk (several cache entries hold only a tokenizer)."""
+    out = []
+    for d in HF_HUB.glob("models--*"):
+        if any(d.glob("snapshots/*/*.safetensors")) or any(d.glob("snapshots/*/pytorch_model*.bin")):
+            out.append(d.name[len("models--"):].replace("--", "/"))
+    return sorted(out)
+
+
+def missing_models(text, folder):
+    """Model ids named in code or a command that cannot load offline (rounds of an earlier goal died on an invented
+    'microsoft/modernbert-large'). A local folder with weights counts as present."""
+    have, bad = set(m.lower() for m in cached_models()), []
+    for mid in set(re.findall(r"""["']([A-Za-z0-9][\w.-]*/[\w.-]+)["']""", text)):
+        if re.search(r"\.(py|csv|parquet|json|txt|log|pt|bin|safetensors|jsonl|md)$", mid, re.I) or mid.lower() in have:
+            continue
+        loc = Path(mid) if Path(mid).is_absolute() else Path(folder or ".", mid)
+        if loc.exists() or (folder and any(Path(folder).glob(f"*/{mid}"))):
+            continue
+        if re.match(r"^(src|data|out|checks|models)/", mid):  # a project path, not a hub id
+            continue
+        bad.append(mid)
+    return bad
+
+
+def model_name_error(text, folder):
+    bad = missing_models(text, folder)
+    return (f"Refused: {', '.join(bad)} cannot load offline (not in the Hugging Face cache with weights, not a local folder). "
+            f"Use one of: {', '.join(cached_models())}; or a local model folder such as models/gemma-3-1b-it, "
+            "models/gemma-4-12b-it, models/AfriqueQwen-8B.") if bad else ""
+
+
+def env_python(cmd, env):
+    """Jobs run with the goal's Python environment: a command that starts with another python is pointed at it
+    (an earlier goal's jobs died on a CPU-only .venv without torch)."""
+    if not env:
+        return cmd
+    py = str(plat.venv_python(env))
+    pat = re.compile(r"""(^|[;{]|\bcd\s+\S+\s*;)(\s*)(?:&\s*)?(?:"([^"]*?python(?:3)?(?:\.exe)?)"|'([^']*?python(?:3)?(?:\.exe)?)'|([^"'\s;]*python(?:3)?(?:\.exe)?))(?=\s|$)""", re.I)
+
+    def swap(m):  # every statement that starts a python, also after `cd x;` (earlier jobs used .\.venv\Scripts\python.exe)
+        try:
+            same = Path(m.group(3) or m.group(4) or m.group(5)).resolve() == Path(py).resolve()
+        except OSError:
+            same = False
+        q = "'" if m.group(4) else '"'  # keep single quotes inside a powershell -Command "..." string
+        return m.group(0) if same else f'{m.group(1)}{m.group(2)}{"& " if plat.IS_WIN else ""}{q}{py}{q}'
+    return pat.sub(swap, cmd)
+
+
+def quote_exe(cmd):
+    """PowerShell splits an unquoted program path at its first space ('...\\My Project\\...\\python.exe' fails
+    with 'not recognized'): call such a path with & and quotes."""
+    m = re.match(r'\s*(?!&|")([A-Za-z]:[\\/][^"\n]*?\.exe)(?=\s|$)', cmd)
+    return f'& "{m.group(1)}"{cmd[m.end():]}' if m and " " in m.group(1) else cmd
+
+
 def job_state(g, jid):
     j = dict(g["jobs"].get(jid) or {})
     if not j:
@@ -294,10 +354,208 @@ def job_state(g, jid):
         j.update(status="finished", exit=m.group(1) or "?")
     elif not _alive(j["pid"]):
         j.update(status="finished", exit=j.get("exit") or "unknown (no exit line)")
+    if j["status"] == "finished":
+        note_best(g["id"], jid, j, tail)
     return j, tail
 
 
+SCORE_RE = re.compile(r"(?i)(?:held.?out|test|dev)[^\n]{0,40}?(?:balanced accuracy|accuracy|macro.?f1|f1|score|auc)\s*[:=]?\s*(\d?\.\d+)")
+
+
+def record_scores(gid, res):
+    """Score tracker (user, 2026-12-19: 'add a current score tracker'): the number each check prints, every time the app runs it."""
+    rows = []
+    for cid, (code, out) in res.items():
+        m = SCORE_RE.findall(out or "")
+        if m:
+            rows.append({"t": datetime.now().isoformat(timespec="minutes"), "check": cid, "score": float(m[-1]), "pass": code == 0})
+    if rows:
+        with _lock:
+            g = load(gid)
+            for x in rows:
+                x["round"] = g["round"]
+            g["score_log"] = (g.get("score_log") or []) + rows
+            g["score_log"] = g["score_log"][-200:]
+            save(g)
+
+
+def code_fingerprint(code, cmd):
+    """Same model code (comments, blank lines and spacing ignored) and same command -> same fingerprint."""
+    lines = [re.sub(r"\s+", " ", re.sub(r"(?<!['\"])#.*$", "", x)).strip() for x in code.splitlines()]
+    run = re.findall(r"[\w\-]+\.py(?:\s+--?[\w\-]+(?:[ =][^\s\"';&|}]+)?)*", cmd)  # the script and its flags, however it is launched
+    norm = "\n".join(x for x in lines if x) + "\n" + (" ".join(run) if run else re.sub(r"\s+", " ", cmd).strip()).lower()
+    return hashlib.sha1(norm.encode()).hexdigest()[:16]
+
+
+def next_operator(g):
+    """AIDE-style search policy (Jiang et al. 2025, arXiv 2502.13138; Toledo et al., NeurIPS 2025, arXiv 2507.02554):
+    every step is one operator on one node of the solution tree - DEBUG the last crashed run, DRAFT a new solution
+    until there are 3 different ones, otherwise IMPROVE the best. A draft that scores below the best is not a dead end:
+    it is a blend ingredient and gets improved later (user, 2026-12-20)."""
+    jobs = [j for j in (g.get("jobs") or {}).values() if j.get("status") == "finished" and j.get("fp")]
+    if jobs:
+        last = max(jobs, key=lambda j: j.get("started", ""))
+        tail = _tail(last.get("log") or "", 3000)
+        m = re.search(r"exit code (\d*)\]", tail)
+        if m and m.group(1) != "0" and last.get("cv") is None:
+            err = [x for x in tail.splitlines() if re.search(r"Error|Exception|Traceback|not found|No such", x)][-2:]
+            return ("DEBUG", f"the last run ({last.get('method') or 'job'}) crashed (exit code {m.group(1) or '?'}): {' | '.join(e.strip()[:160] for e in err)}. "
+                    "Fix exactly that error in the same model and run it again; change nothing else.")
+    cvs = g.get("cv_log") or []
+    kinds = {re.sub(r"[^a-z]", "", (x.get("method") or "").lower())[:24] for x in cvs}
+    best = g.get("best") or {}
+    if len(kinds) < 3:
+        return ("DRAFT", f"only {len(kinds)} different solution(s) have a CV. Write a NEW solution of a different family (a goal_templates "
+                "file not yet measured: lora_names, atlas_lm, hidden_probe, encoder_finetune with other settings) and get its 5-fold CV. "
+                "It may score below the best: a draft is kept for the blend.")
+    weaker = [x for x in cvs if best and x.get("cv") is not None and x["cv"] < best.get("cv", 0) and x.get("job") != best.get("job")]
+    return ("IMPROVE", f"start from the best model file ({best.get('file', '?')}, CV {best.get('cv', 0):.4f}) and make ONE change: "
+            "a setting, more data, or blending in a weaker draft with different errors"
+            + (f" (drafts available: {', '.join(sorted({x['method'][:50] for x in weaker})[:4])})" if weaker else "") + ".")
+
+
+def pre_state(g):
+    """Fingerprint of everything the pre-check's output depends on: the model file, every goal template, and the
+    predictions file it wrote. None if something is missing."""
+    try:
+        folder = Path(guard.project_folder(g["project"]) or ".")
+        mf = folder / (g.get("model_file") or "")
+        parts = [mf.read_bytes()] if g.get("model_file") else []
+        tdir = mf.parent / "goal_templates"
+        parts += [f.read_bytes() for f in sorted(tdir.glob("*.py"))] if tdir.is_dir() else []
+        preds = mf.parent.parent / "out" / "goal_heldout_preds.csv"  # <project>/src/goal_model.py -> <project>/out/
+        if not preds.is_file():
+            return None
+        parts += [preds.read_bytes()]
+        return hashlib.sha1(b"\0".join(parts)).hexdigest()[:16]
+    except OSError:
+        return None
+
+
+def auto_cv(g):
+    """The mechanical step no worker should be able to skip: when the model file has no 5-fold CV yet for its exact code,
+    the app starts that CV job itself (overnight 2026-12-20, smaller workers changed the model and never ran the CV).
+    The CV command is the pre-check without --final. Returns the tool's answer, or '' when nothing was started."""
+    pre = (g.get("pre_check") or "").strip()
+    if "--final" not in pre or not g.get("model_file") or live_jobs(g["id"]):
+        return ""
+    cmd = pre.replace(" --final", "")
+    mf = Path(guard.project_folder(g["project"]) or ".", g["model_file"])
+    if not mf.is_file():
+        return ""
+    fp = code_fingerprint(mf.read_text(encoding="utf-8", errors="replace"), quote_exe(env_python(cmd, g.get("env"))))
+    if any(j.get("fp") == fp for j in (g.get("jobs") or {}).values()):
+        return ""
+    out = run_tool("start_job", {"command": cmd, "name": f"auto_cv_r{g['round']}"}, {"_goal": g["id"]})
+    journal(g["id"], f"- the app started the 5-fold CV of the changed model itself: {out[:200]}")
+    return out
+
+
+def model_label(path):
+    """What a job ran, from the first line of its model file's docstring (the last design card can be older than the code)."""
+    try:
+        m = re.match(r'\s*(?:"""|\'\'\')\s*(.+)', Path(path).read_text(encoding="utf-8", errors="replace"))
+        return re.sub(r"^.*?goal model:\s*", "", m.group(1)).strip().rstrip(".")[:120] if m else ""
+    except OSError:
+        return ""
+
+
+def critic_for(g):
+    """The critic for this round. When the loop is stuck (2+ rounds without gain) and a stuck_critic is set, that model
+    takes the critic's seat: a different family looks at the loop with fresh eyes (user, 2026-12-20: Hermes as the critic
+    when there is a stuck loop)."""
+    if g.get("stuck_critic") and g.get("no_gain", g.get("no_progress", 0)) >= 2:
+        return g["stuck_critic"]
+    return g["critic_model"]
+
+
+def last_card(gid):
+    try:
+        with open(gdir(gid) / "method_cards.jsonl", encoding="utf-8") as f:
+            return json.loads(f.readlines()[-1])
+    except (OSError, IndexError, ValueError):
+        return {}
+
+
+NO_CV_ROUNDS = 3
+
+
+def card_blocked(gid):
+    """Designing without measuring is going in circles (rounds 59-76 of an earlier goal: 18 rounds of new cards, no CV)."""
+    with _lock:
+        g = load(gid)
+        if "last_cv_round" not in g and "cv_rounds_from" not in g:  # count from the first card after this rule began
+            g["cv_rounds_from"] = g["round"]
+            save(g)
+    since = g["round"] - g.get("last_cv_round", g["cv_rounds_from"] if "cv_rounds_from" in g else g["round"])
+    if since >= NO_CV_ROUNDS:
+        return (f"Refused: {since} rounds without a new CV number. Before any new design, measure the CURRENT model: fix it if it is "
+                "broken, smoke_test, then the 5-fold CV with start_job and wait_job. A new card is accepted once a CV is recorded.")
+    return ""
+
+
+LADDER_MARGIN = 0.005  # about the CV's standard error (5 folds, per-fold SD ~0.015); smaller gains are noise
+
+
+def ladder_line(g):
+    lad = g.get("ladder") or {}
+    bar = lad.get("bar") if lad.get("bar") is not None else (g.get("best") or {}).get("cv")
+    return (f"WIN CONDITION (ladder; user, 2026-12-20): a 5-fold CV of at least {bar + LADDER_MARGIN:.4f} (bar {bar:.4f} + {LADDER_MARGIN}) "
+            f"is a WIN and raises the bar ({len(lad.get('wins', []))} wins so far). Final target: held-out above 0.90 (check C1). "
+            "Aim for BIG jumps (+0.01 or more): add strong new members (fine-tuned readers, sibling specialists) and stack "
+            "out-of-fold predictions; one-setting tweaks rarely clear the bar.") if bar is not None else ""
+
+
+def note_best(gid, jid, j, tail):
+    """Keep wins (user, 2026-12-19: 'make sure it keeps wins and improves on them'): a finished job whose log reports a
+    5-fold CV above the best so far saves the model file it ran as the goal's best; the worker builds on that file."""
+    m = re.findall(r"5-fold CV balanced accuracy (\d\.\d+)", tail)
+    if not m or not j.get("model_snap") or not Path(j["model_snap"]).is_file():
+        return
+    cv = float(m[-1])
+    with _lock:
+        g = load(gid)
+        if jid in g.setdefault("cv_seen", []):
+            return
+        g["cv_seen"].append(jid)
+        if jid in g.get("jobs", {}):
+            g["jobs"][jid]["cv"] = cv
+        g.setdefault("cv_log", []).append({"round": j.get("round", g["round"]), "job": jid, "cv": cv, "method": j.get("method") or f"job {jid}"})
+        g["cv_log"] = g["cv_log"][-40:]
+        g["last_cv_round"] = g["round"]
+        best = g.get("best") or {}
+        # ladder (user, 2026-12-20: "keep beating the previous until you reach 0.9"): a CV at least LADDER_MARGIN above the
+        # last win is a WIN and raises the bar; smaller gains still update the kept best but are not counted as wins
+        lad = g.setdefault("ladder", {"bar": best.get("cv"), "wins": []})
+        if lad.get("bar") is None or cv >= lad["bar"] + LADDER_MARGIN:
+            lad["wins"].append({"round": g["round"], "job": jid, "cv": cv, "previous_bar": lad.get("bar"), "method": j.get("method") or ""})
+            journal(gid, f"## WIN {len(lad['wins'])} (ladder): 5-fold CV {cv:.4f} beats the bar {lad.get('bar')} by >= {LADDER_MARGIN}; new bar {cv:.4f}")
+            lad["bar"] = cv
+        if cv > best.get("cv", -1):
+            bd = gdir(gid) / "best"
+            bd.mkdir(exist_ok=True)
+            f = bd / f"model_cv{cv:.4f}_{jid}.py"
+            shutil.copy2(j["model_snap"], f)
+            g["best"] = {"cv": cv, "job": jid, "round": g["round"], "file": str(f), "previous": best.get("cv")}
+            journal(gid, f"## NEW BEST: 5-fold CV {cv:.4f} (was {best.get('cv', 'none')}), job {jid}; its model file is kept at `{f}`")
+        save(g)
+
+
 TOOLS = [
+    {"type": "function", "function": {"name": "method_card", "description": "REQUIRED before you change the goal's model file. Write the design of ONE method, from a paper or a knowledge-tree node (PaperCoder-style plan + logic design). The app stores it and adds it to the knowledge tree.",
+     "parameters": {"type": "object", "properties": {
+        "method": {"type": "string", "description": "name of the method"},
+        "papers": {"type": "array", "items": {"type": "string"}, "description": "paper ids it comes from (arXiv/DOI), or the tree node"},
+        "why_new": {"type": "string", "description": "why this is a NEW direction, not another variant of something already tried"},
+        "inputs": {"type": "string", "description": "what goes in (texts, extra data, which local model)"},
+        "steps": {"type": "array", "items": {"type": "string"}, "description": "the algorithm, in execution order, one step each"},
+        "hyperparams": {"type": "object", "description": "every setting with its value; take values from the paper, never invent"},
+        "runtime": {"type": "string", "description": "CPU or GPU, expected minutes per CV fold"},
+        "expected_cv": {"type": "number", "description": "the 5-fold CV you expect"},
+        "unclear": {"type": "array", "items": {"type": "string"}, "description": "what the paper does not say and how you resolve it"}},
+        "required": ["method", "papers", "steps", "hyperparams", "expected_cv"]}}},
+    {"type": "function", "function": {"name": "smoke_test", "description": "Run the goal's quick smoke test of the model file (a few hundred texts, minutes). REQUIRED to pass after you change the model file, before any full run or start_job.",
+     "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {"name": "start_job", "description": "Start a long or GPU-heavy command (training, a big evaluation, a download) in the background, in the project folder; output goes to a log. Use it for anything over ~5 minutes or that needs the GPU (your own model fills the GPU), then call wait_job.",
      "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "PowerShell command, e.g. python train.py --epochs 1"}, "name": {"type": "string", "description": "short name, letters/digits"}}, "required": ["command"]}}},
     {"type": "function", "function": {"name": "job_status", "description": "Is a background job still running? Its state, exit code if finished, and the end of its log.",
@@ -345,13 +603,37 @@ def run_tool(name, a, opts, needs_ok=None):
         jd = gdir(gid) / "jobs"
         jd.mkdir(exist_ok=True)
         ps1, log = jd / f"{jid}{plat.script_suffix()}", jd / f"{jid}.log"
+        cmd = quote_exe(env_python(re.sub(r"\s*&&\s*", "; ", cmd) if plat.IS_WIN else cmd, g.get("env")))  # Windows PowerShell 5.1 has no &&
         ps1.write_text(plat.job_script(cmd), encoding="utf-8-sig" if plat.IS_WIN else "utf-8")
+        snap, fp = "", ""
+        mf = Path(guard.project_folder(g["project"]) or ".", g.get("model_file") or "")
+        bad = model_name_error(cmd + "\n" + (mf.read_text(encoding="utf-8", errors="replace") if g.get("model_file") and mf.is_file() else ""),
+                               guard.project_folder(g["project"]))
+        if bad:  # every refusal comes BEFORE the process starts
+            return bad
+        if re.search(r"goal_system\.py\b[^;|&]*--final", cmd):  # held-out runs are the app's job, after every model change
+            return ("Refused: the app runs `--final` itself (the pre-check) whenever the model changes, and the held-out score is in "
+                    "the check output. Choose with the 5-fold CV: start_job without --final.")
+        busy = [k for k in live_jobs(gid)]
+        if busy:  # one GPU job at a time
+            return f"Refused: job {busy[0]} is still running. Call wait_job on it first; two jobs at once fight over the GPU."
+        if g.get("model_file") and mf.is_file():  # the exact model this job runs, so a new best CV can be kept
+            fp = code_fingerprint(mf.read_text(encoding="utf-8", errors="replace"), cmd)
+            twin = next((k for k, v in g["jobs"].items() if v.get("fp") == fp and (v.get("cv") is not None or "exit code 0]" in _tail(v.get("log") or "", 400))), None)
+            if twin:  # user (2026-12-19): "ensure that it's not running in circles doing the same things"
+                got = f"5-fold CV {g['jobs'][twin]['cv']:.4f}" if g["jobs"][twin].get("cv") is not None else "it finished; read its log with job_status"
+                return (f"Refused: this exact model code with this command already ran as job {twin} ({got}, "
+                        f"round {g['jobs'][twin].get('round', '?')}). Running it again gives the same result: change the model first.")
         p = subprocess.Popen(plat.script_argv(ps1), cwd=guard.project_folder(g["project"]),
                              env=workbench.env_vars(workbench.env_for(f"goal-{gid}", guard.project_folder(g["project"]))),
                              stdout=open(log, "wb"), stderr=subprocess.STDOUT, **plat.popen_group_kwargs())
+        if g.get("model_file") and mf.is_file():
+            snap = str(jd / f"{jid}_model.py")
+            shutil.copy2(mf, snap)
         with _lock:
             g = load(gid)
-            g["jobs"][jid] = {"command": cmd, "pid": p.pid, "log": str(log), "started": datetime.now().isoformat(timespec="seconds"), "status": "running"}
+            g["jobs"][jid] = {"command": cmd, "pid": p.pid, "log": str(log), "started": datetime.now().isoformat(timespec="seconds"), "status": "running", "model_snap": snap, "fp": fp, "round": g["round"],
+                              "method": model_label(snap) or str(last_card(gid).get("method") or "")[:120]}
             save(g)
         journal(gid, f"- job **{jid}** started: `{cmd}` (pid {p.pid})")
         return f"Job {jid} started (pid {p.pid}); log: {log}. Call wait_job to pause until it ends, or job_status to peek."
@@ -423,25 +705,58 @@ def keep_awake(on):
     plat.keep_awake(on)
 
 
+RUNNER_LOCK = GOALS / "runner.lock"  # one goal runner across processes: pid, refreshed every 60 s
+
+
+def runner_owner():
+    """The pid holding the runner lock if its heartbeat is fresh (under 3 min), else None."""
+    try:
+        if time.time() - RUNNER_LOCK.stat().st_mtime < 180:
+            return int(RUNNER_LOCK.read_text().strip() or 0) or None
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def own_runner():
+    """Take or keep the lock; False if another live process holds it."""
+    other = runner_owner()
+    if other and other != os.getpid() and _alive(other):  # a lock left by an exited copy does not count
+        return False
+    RUNNER_LOCK.write_text(str(os.getpid()))
+    return True
+
+
 class Runner:
     """Runs one goal at a time (one GPU) and resumes active goals after a restart."""
 
     def __init__(self, app):
         self.app = app
         self.current = None
+        threading.Thread(target=self.heartbeat, daemon=True).start()
         threading.Thread(target=self.loop, daemon=True).start()
 
+    def heartbeat(self):
+        while True:
+            if runner_owner() == os.getpid():
+                os.utime(RUNNER_LOCK)
+            time.sleep(60)
+
     # -------- JSON replies outside chat(), at the loaded context (no reload); cpu=True keeps the GPU free
-    def ask_json(self, model, prompt, max_tokens=1500, cpu=False):
+    def ask_json(self, model, prompt, max_tokens=1500, cpu=False, system=None, ctx_cap=32768, ctx_force=0):
         a = self.app
         if cpu:
             ctx = 4096
         else:
             loaded = [m for m in a.get("/api/ps")["models"] if m["name"] == model]
-            ctx = loaded[0].get("context_length") if loaded else min(32768, a.max_fit_ctx(model))
+            want = ctx_force or min(ctx_cap, a.max_fit_ctx(model))  # ctx_force: more context than fits the GPU (rest runs on the CPU)
+            ctx = loaded[0].get("context_length") if loaded and loaded[0].get("context_length", 0) >= want else want
+            if loaded and ctx != loaded[0].get("context_length"):
+                loaded = []
             if not loaded:
                 a.unload_all()
-        req = {"model": model, "messages": [{"role": "user", "content": prompt}], "stream": False, "format": "json",
+        msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
+        req = {"model": model, "messages": msgs, "stream": False, "format": "json",
                "keep_alive": os.environ.get("BRIDGE_KEEP_ALIVE", "30m"), "think": False,
                "options": {"num_ctx": ctx, "num_predict": max_tokens, "temperature": 0.2, **({"num_gpu": 0} if cpu else {})}}
         if model in getattr(a, "NO_THINK", set()):
@@ -474,13 +789,29 @@ class Runner:
             elif ev.get("type") not in ("done", "stats", "reset_answer"):
                 LIVE[gid].append(dict(ev))
             if ev.get("type") in ("tool_call", "tool_result", "info", "error"):
-                ev_log.append(ev)
+                ev_log.append({**ev, "_t": time.time()})
             del LIVE[gid][:-300]
         opts = {"code": True, "tools": True, "approval": "auto", "unattended": True, "project": g["project"], "level": "standard",
                 "think": False, "max_minutes": max_minutes, "max_steps": max_steps, "switch_after_min": max(5, max_minutes / 2),
-                "_goal": gid, "preload": True, "cmd_cap_s": cmd_cap_s, "all_tools": True}
-        if g.get("lit_due") and PHASE.get(gid) != "plan":
-            LITGATE[gid] = opts["lit_gate"] = {"reads": 0, "kg": 0}  # a blocking command may not eat the round: long runs go to start_job
+                "_goal": gid, "preload": True, "cmd_cap_s": cmd_cap_s, "all_tools": True,
+                "role_system": role_prompt(g, "lit_reviewer" if (g.get("lit_need") or g.get("lit_due")) else "worker")
+                + ("\n\n" + role_prompt(g, "worker") if (g.get("lit_need") or g.get("lit_due")) else "")}
+        workbench.OFFLINE = bool(g.get("offline"))
+        if g.get("offline"):
+            opts["offline"] = True
+        if g.get("model_file") and PHASE.get(gid) != "plan":
+            opts["code_gate"] = {"gid": gid, "card": False, "dirty": False, "smoke_ok": False, "model_file": g["model_file"],
+                                 "smoke_cmd": g.get("smoke_cmd") or "", "checks": check_scripts(g)}
+        # user (2026-12-19): "a big literature review for 10 mins and then stop it ... after that just make it read papers over
+        # time for the lit review step". A block round: 10 minutes, local library papers only, breadth over every branch,
+        # coding locked. Every later round: read at least 1 paper before code (steady reading).
+        if g.get("lit_block") and PHASE.get(gid) != "plan":
+            need = {"reads": 10**6, "kg": 10**6}
+            opts["max_minutes"] = 10
+        else:
+            need = {"reads": 1, "kg": 0}
+        if need and PHASE.get(gid) != "plan":
+            LITGATE[gid] = opts["lit_gate"] = {"reads": 0, "kg": 0, "need_r": need["reads"], "need_k": need["kg"]}  # a blocking command may not eat the round: long runs go to start_job
         try:
             out = self.app.chat({"model": model or g["model"], "chat_id": f"goal-{gid}", "messages": [{"role": "user", "content": prompt}], "options": opts}, emit)
         finally:  # nothing the round started in its terminal or Python session outlives it (long runs belong in start_job)
@@ -498,7 +829,7 @@ class Runner:
             time.sleep(5)
 
     def tick(self):
-        if self.current:
+        if self.current or not own_runner():
             return
         goals = [x for x in listing() if x["status"] in ACTIVE_STATES + ("queued",)]
         # several goals share the one GPU in turns: whichever had its last round longest ago goes next
@@ -518,6 +849,9 @@ class Runner:
         if env and plat.is_venv(env):
             workbench.ENV_OF[f"goal-{gid}"] = env  # the Python environment you chose for this goal
         while True:
+            if not own_runner():  # another copy of the app took over: stop here, never two runners on one goal
+                return
+            live_jobs(gid)
             with _lock:
                 g = load(gid)
             if g["status"] not in ACTIVE_STATES + ("queued",):
@@ -625,7 +959,7 @@ Never train anything while planning (commands are cut off after 3 minutes).""", 
 GOAL: {g['goal']}
 
 PLANNING NOTE:
-{report[-7000:]}""")
+{report[-7000:]}""", system=role_prompt(g, "planner"))
         checks = [c for c in (draft.get("checks") or []) if isinstance(c, dict) and c.get("text") and c.get("verify")][:6]
         crit = self.ask_json(g["critic_model"], f"""You are the critic. Argue with these checks for the goal below.
 Each check's "verify" must be a real command that runs the real evaluation on the real data (not one that a script could
@@ -636,7 +970,7 @@ Return JSON: {{"objections": ["..."], "checks": [{{"text": "...", "verify": "...
 
 GOAL: {g['goal']}
 
-PROPOSED: {json.dumps({'checks': checks, 'protect': draft.get('protect') or []}, indent=1, ensure_ascii=False)}""")
+PROPOSED: {json.dumps({'checks': checks, 'protect': draft.get('protect') or []}, indent=1, ensure_ascii=False)}""", system=role_prompt(g, "critic"))
         final = [c for c in (crit.get("checks") or []) if isinstance(c, dict) and c.get("text") and c.get("verify")][:6] or checks
         if not final:
             raise RuntimeError("the planner produced no checks")
@@ -699,6 +1033,35 @@ Return JSON: {{"checks": [{{"text": "...", "verify": "...", "pass_if": "...", "s
     def verify(self, g, only_open=True):
         folder = guard.project_folder(g["project"])
         res = {}
+        busy = live_jobs(g["id"])
+        if busy:  # one GPU job at a time: the pre-check and checks train and predict too, so they wait for the job
+            journal(g["id"], f"- checks wait: job {', '.join(busy)} is still running (one GPU job at a time); they run once it ends")
+            return res
+        pre = (g.get("pre_check") or "").strip()
+        same = pre_state(g) if pre else None
+        if pre and same and same == g.get("pre_state"):
+            # the model code and the predictions file are exactly as the app's last pre-check left them: running it again
+            # (about an hour for a fine-tuned encoder) would only rewrite the same file (seeded models)
+            journal(g["id"], "- app's pre-check skipped: model code and regenerated predictions unchanged since the last pre-check")
+            pre = ""
+        if pre and any(c["status"] != "met" for c in g["checks"]):
+            # provenance (user, 2026-12-19): the app itself regenerates the predictions from the model file before the checks,
+            # so only results the system produces count, not files tuned by hand.
+            self.app.unload_all()
+            try:
+                r = subprocess.run(plat.shell_argv(pre), cwd=folder, capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=240 * 60, creationflags=CREATE_NO_WINDOW,
+                                   env=workbench.env_vars(workbench.env_for(f"goal-{g['id']}", folder)))
+                code, out = r.returncode, (r.stdout + r.stderr)[-3000:]
+            except subprocess.TimeoutExpired:
+                code, out = 1, "timed out after 240 min"
+            journal(g["id"], f"- app's pre-check (`{pre[:120]}`): exit {code}")
+            if code == 0:
+                with _lock:
+                    g2 = load(g["id"]); g2["pre_state"] = pre_state(g2); save(g2)
+            if code != 0:
+                return {c["id"]: (1, f"the app's pre-check failed (exit {code}), so the predictions were not regenerated:\n{out}")
+                        for c in g["checks"] if not (only_open and c["status"] == "met")}
         for c in g["checks"]:
             if only_open and c["status"] == "met":
                 continue
@@ -720,6 +1083,7 @@ Return JSON: {{"checks": [{{"text": "...", "verify": "...", "pass_if": "...", "s
                     self.app.unload_all()  # the check needs the GPU: free it and run it again
                     continue
                 break
+        record_scores(g["id"], res)
         return res
 
     def judge(self, g, results, extra=""):
@@ -736,7 +1100,7 @@ proves it.{extra}
 
 {listing_}
 
-Return JSON: {{"checks": [{{"id": "C1", "pass": true or false, "evidence": "exact quote from that check's output", "why": "one sentence"}}]}}""")
+Return JSON: {{"checks": [{{"id": "C1", "pass": true or false, "evidence": "exact quote from that check's output", "why": "one sentence"}}]}}""", system=role_prompt(g, "judge"))
         passed, failed = [], []
         for x in v.get("checks") or []:
             if not isinstance(x, dict) or x.get("id") not in results:
@@ -754,7 +1118,12 @@ Return JSON: {{"checks": [{{"id": "C1", "pass": true or false, "evidence": "exac
         gid, r = g["id"], g["round"]
         with _lock:
             g = load(gid)
+            started = auto_cv(g)
+            if started.startswith("Job "):
+                g = load(gid)
             inbox, g["inbox"] = g["inbox"], []
+            if inbox:  # the newest two instructions stay in every brief until newer ones replace them
+                g["directives"] = (g.get("directives", []) + inbox)[-2:]
             job_result = g.pop("job_result", "")
             if "tried" not in g:  # goals from before the attempt ledger: rebuild it from the critic's round notes
                 import re as _re
@@ -779,18 +1148,41 @@ Return JSON: {{"checks": [{{"id": "C1", "pass": true or false, "evidence": "exac
         checks = "\n".join(f"- [{'PASSES' if c['status'] == 'met' else 'open'}] {c['id']}: {c['text']} — the app runs `{c['verify']}`; passes if {c['pass_if']}" for c in g["checks"])
         tried = "\n".join(f"- r{x['r']} [{x['verdict'].upper()}] {x['what']}" + (f" -> {x['result']}" if x.get("result") else "")
                            for x in g.get("tried", [])[-40:]) or "(nothing yet)"
+        playbook = "\n".join(f"{i + 1}. {x}" for i, x in enumerate(g.get("playbook") or [])) or "(empty: the critic starts it)"
         try:
             import kg as _kg
             ktree = "\n".join(_kg.tree(r, 4, 10, 3500) for r in (g.get("kg_roots") or [])) or "(no tree for this goal yet)"
         except Exception as e:  # noqa: BLE001
             ktree = f"(knowledge tree unavailable: {e})"
-        lit = ("LITERATURE REVIEW FIRST (the user's rule: 3 rounds without improvement): before any new code this round, "
+        if g.get("lit_block"):
+            lit = ("BIG LITERATURE REVIEW (the user's request: this whole round, 10 minutes, then it stops): no coding this round. "
+                   "Use ONLY the local paper library (search_papers, then paper_reader on the library PDFs; no web search, no downloads). "
+                   "Go for BREADTH: cover every branch of the knowledge tree (kg_tree), not only the one you know; for each branch "
+                   "find the strongest local papers, read their method and results, and kg_add the method, its reported numbers and "
+                   "conditions under that branch. End with a ranked list of the 3 most promising methods for this goal that use a stronger model (a fine-tuned encoder or a LoRA-tuned language model), "
+                   "each with paper ids and the CV you would expect.\n\n")
+            need = None
+        else:
+            lit = ("STEADY READING (the user's rule): read at least 1 relevant paper section each round before code (paper_reader "
+                   "find/table_view on a library PDF about the method you are testing); papers you read are added to the tree.\n\n")
+            need = None
+        if need and need["kind"] == "full":
+            lit = ("LITERATURE REVIEW FIRST (the user's rule: 3 rounds without improvement): before any new code this round, "
                "search_papers in the library, then discover_papers with at least 3 different queries about the open check's "
                "problem, fetch_pdf and paper_reader on the 2-4 most relevant papers (method and results), library_add each one, "
                "and list in your report the ideas you take from them with paper ids. For every paper: kg_add a paper node and its "
                "methods and claims (with the numbers it reports) under the right subfield (parent=...), adding a subfield if none "
                "fits. Coding tools stay locked until you have read 3 papers (paper_reader/read_paper) and made 3 kg_add calls. "
-               "Then pick the most promising untried branch of the tree and try it.\n\n") if g.get("lit_due") else ""
+               "Then pick the most promising untried branch of the tree and try it.\n\n")
+        elif need:
+            lit = (f"LITERATURE CHECK ON THE LAST FAILURE (the user's rule: go back to the literature whenever an attempt fails). "
+               f"It was: {need.get('focus', '')}\nBefore new code: find out WHY that failed and what works instead. Look in the "
+               "knowledge tree first (kg_tree, kg_query on the method), then search_papers / discover_papers with a query about "
+               "the failure, and read the relevant section of at least 1 paper (paper_reader find/table_view). Then kg_add what you "
+               "learned: a claim under the method that failed (with the paper id and its number), or a better method. Coding "
+               "tools stay locked until 1 paper is read and 1 kg_add is made. Base the next attempt on what you found and say so.\n\n")
+        else:
+            lit = ""
         brief = f"""You are the WORKER in a long autonomous project, round {r}. A skeptical critic sees your tool outputs and code
 changes, and the APP runs the checks itself; only that counts.
 
@@ -806,7 +1198,24 @@ WHAT EARLIER ROUNDS ESTABLISHED: {' '.join(g['notes'][-12:]) or '(nothing yet)'}
 CRITIC'S OBJECTIONS FROM THE LAST ROUND (answer each: fix it, or show output proving it wrong):
 {chr(10).join('- ' + o for o in g['objections']) or '(none)'}
 {('NEW INSTRUCTIONS FROM THE USER (these come first):' + chr(10) + chr(10).join('- ' + x for x in inbox)) if inbox else ''}
+{('STANDING INSTRUCTIONS (the latest from the user or Claude; they come before the plan and the objections until done):' + chr(10) + chr(10).join('- ' + x for x in g.get('directives', []) if x not in inbox)) if [x for x in g.get('directives', []) if x not in inbox] else ''}
 {('RESULT OF THE JOB YOU WAITED FOR:' + chr(10) + job_result) if job_result else ''}
+
+LESSONS FROM PAST HACKATHONS OF THIS KIND (what worked and failed before; do not repeat a failed one):
+{lessons_block(g.get('task_kinds'), 8)}
+
+CV RESULTS SO FAR (every measured model, newest last; never re-run a row, build on the best):
+{chr(10).join(f"- r{x['round']} {x['method']}: CV {x['cv']:.4f}" for x in (g.get('cv_log') or [])[-10:]) or '(none yet)'}
+
+FIRST TWO TOOL CALLS THIS ROUND (the user's reading rule; code, commands and jobs stay locked until both are done): (1) search_papers with a query about this step, (2) read_paper on one result you have not read yet. Then do the operator below.
+
+THIS STEP'S OPERATOR (the app's search policy; do this one thing this round): {' - '.join(next_operator(g))}
+
+{ladder_line(g)}
+BEST SO FAR (kept by the app; build on it): {(f"5-fold CV {g['best']['cv']:.4f} from job {g['best']['job']} (round {g['best']['round']}); its exact model file: {g['best']['file']}. Each change must beat this CV. If your change scores lower, copy that file back over the model file before the next idea; never lose the best." ) if g.get('best') else "(no CV recorded yet: run the 5-fold CV of the current model with start_job first)"}
+
+PLAYBOOK FOR THIS GOAL (evolving: the critic edits it each round from what worked and what failed; follow it):
+{playbook}
 
 KNOWLEDGE TREE (field > subfield > method/claim/paper > our measured results; kg_tree to see more, kg_add with parent= to grow it):
 {ktree}
@@ -867,16 +1276,31 @@ Rules:
             p = Path(guard.project_folder(g["project"])) / key
             if p.suffix.lower() in (".py", ".ps1", ".sh", ".r", ".js") and p.is_file():
                 new_files_txt += f"\n--- {key} (written by the worker, now locked; check it evaluates honestly) ---\n{p.read_text(encoding='utf-8', errors='replace')[:4000]}"
-        c = self.ask_json(g["critic_model"], f"""You are the CRITIC in a debate with the worker about a long project. Be skeptical and specific.
+        cm = critic_for(g)
+        cctx = int(g.get("stuck_critic_ctx") or 0) if cm != g["critic_model"] else 0
+        budget = max(9000, min(90000, int((cctx or min(CRITIC_CTX, self.app.max_fit_ctx(cm))) * 2.2) - 20000))  # chars of the round the critic sees
+        c = self.ask_json(cm, f"""You are the CRITIC in a debate with the worker about a long project. Be skeptical and specific.
 
 GOAL: {g['goal']}
+BEST 5-FOLD CV SO FAR (kept by the app): {(f"{g['best']['cv']:.4f} ({g['best'].get('job')})") if g.get('best') else "none yet"}. {ladder_line(g)} Compare a new CV ONLY with
+this number. Scores quoted in the goal text are older held-out scores of other systems, not CVs. A CV below the best is
+information, not a failure: a new model family is often weaker alone and still helps a blend (user, 2026-12-20).
 CHECKS (the app runs them; results below): {json.dumps([{k: x[k] for k in ('id', 'text', 'pass_if', 'status')} for x in g['checks']], ensure_ascii=False)}
 
+CURRENT RULES PER STEP (improve EVERY step via step_edits: what would have made the planner, literature review, your own critique, the judge or introspection better this round?):
+{json.dumps(g.get('step_rules') or {}, ensure_ascii=False)}
+
+THE WORKER'S CURRENT PLAYBOOK (you maintain it via playbook_edits: keep rules that helped, drop ones that misled, add what this round taught about thinking and working on THIS goal; rules must never loosen a guardrail):
+{chr(10).join(f"{i + 1}. {x}" for i, x in enumerate(g.get('playbook') or [])) or '(empty)'}
+
+LESSONS FROM PAST HACKATHONS OF THIS KIND ({', '.join(g.get('task_kinds') or []) or 'untagged'}): what worked and what failed before, with evidence. Judge this round against them; add a lesson only when this round's evidence supports a rule that would hold in ANY hackathon of this kind:
+{lessons_block(g.get('task_kinds'), 15)}
+
 WORKER'S REPORT:
-{report[-4000:]}
+{report[-budget // 4:]}
 {note}
 WORKER'S TOOL CALLS AND OUTPUTS:
-{chr(10).join(evidence)[-9000:] or '(none)'}
+{chr(10).join(evidence)[-budget:] or '(none)'}
 
 WORKER'S CODE CHANGES (diffs):
 {chr(10).join(diffs)[-6000:] or '(none)'}
@@ -896,10 +1320,14 @@ Return JSON:
  "unsupported": ["claims or numbers in the report that no output shows, or 'ready to run' without a run"],
  "objections": ["what is wrong or missing, as instructions the worker must answer next round"],
  "progress": "none" | "some" | "good",
- "attempt": "what the worker tried this round, in one line: the method and its key settings (e.g. char TF-IDF 2-5 + LR C=0.5 on Task B)",
+ "attempt": "what the worker tried this round, in one line: the method and its key settings (e.g. LoRA r=16 on Gemma 3 1B, label-constrained output, 2 epochs)",
  "outcome": "its measured result in one line, with the number an output shows (e.g. check: +1.62, better in 23/30), or 'no result (why)'",
  "summary": "two sentences: what this round really established (with evidence) and what failed",
- "next": "the single most useful next step"}}""")
+ "step_edits": {{"<one of planner, lit_reviewer, critic, judge, introspection>": {{"add": ["at most 1 short rule that would have made THAT step better this round"], "drop": [numbers]}}}},
+ "playbook_edits": {{"add": ["at most 2 short rules (under 200 chars) for how the worker should THINK and WORK on THIS goal, learned from this round's evidence"], "drop": [numbers of current playbook rules that proved wrong or useless], "why": "one line"}},
+ "app_friction": "ONE concrete, small change to the APP (its tools or rules, not the worker's code) that would have saved the most time this round, or 'none'. Lean only: no new features for their own sake",
+ "lessons": [{{"lesson": "at most 2 general rules for ANY hackathon of this kind (no file names of this goal), only if this round's evidence shows them", "evidence": "the number or round that shows it", "verdict": "worked or failed"}}],
+ "next": "the single most useful next step"}}""", system=role_prompt(g, "critic"), ctx_cap=CRITIC_CTX, ctx_force=cctx)
         suspect = c.get("integrity") == "suspect" or bool(restored)
         PHASE[gid] = "judge"
         passed, failed, _ = ([], [], {}) if suspect else self.judge(g, results)
@@ -927,36 +1355,93 @@ Return JSON:
             g["tried"] = (g.get("tried", []) + [{"r": r, "what": str(c.get("attempt") or c.get("summary") or "")[:300],
                           "result": str(c.get("outcome") or "")[:300], "passed": [x for x, _ in passed], "suspect": suspect,
                           "verdict": "win" if passed else "suspect" if suspect else {"good": "win", "some": "partial"}.get(progress, "loss")}])[-200:]
-            g["no_progress"] = 0 if progress != "none" else g["no_progress"] + 1
+            # a finished CV is information even when it is worse (user, 2026-12-20: "the approach got worse but doesn't mean
+            # it's the wrong direction"): it resets the stuck count; a new best CV is a gain like a passing check
+            new_cv = len(g.get("cv_log") or []) > g.get("cv_n_seen", 0)
+            new_best = (g.get("best") or {}).get("cv") not in (None, g.get("best_seen"))
+            n_wins = len((g.get("ladder") or {}).get("wins", []))
+            new_best, g["wins_seen"] = new_best or n_wins > g.get("wins_seen", n_wins), n_wins
+            g["cv_n_seen"], g["best_seen"] = len(g.get("cv_log") or []), (g.get("best") or {}).get("cv")
+            g["no_progress"] = 0 if (progress != "none" or new_cv) else g["no_progress"] + 1
+            # user (2026-12-19): "set introspection to do on no gain over 2 rounds". Gain = a check newly passes or the critic
+            # rates the round "good"; "some progress" no longer postpones introspection.
+            if "no_gain" not in g:  # first round under this rule: count the trailing rounds without gain from history
+                g["no_gain"] = 0
+                for h in reversed(g.get("history", [])):
+                    if h.get("passed") or h.get("progress") == "good":
+                        break
+                    g["no_gain"] += 1
+            g["no_gain"] = 0 if (passed or progress == "good" or new_best) else g["no_gain"] + 1
             # user rule (2026-12-18): "if no improvement over 3 rounds do literature review again". Improvement = a check
             # newly passes or the critic rates the round "good" ("some" does not count).
+            # user (2026-12-18): "it needs to do this literature review thing iteratively, it should go back to it when stuff
+            # fails". Every failed attempt -> the next round starts with a TARGETED review of that failure (1 paper, 1 tree
+            # fact); 3 failures in a row -> a FULL review (3 papers, 3 facts). Coding stays locked until the review is done.
             gate = LITGATE.pop(gid, None) or {"reads": 0, "kg": 0}
-            reads = gate["reads"]
-            if g.get("lit_due") and gate["reads"] >= 3 and gate["kg"] >= 3:
-                g["lit_due"] = False
-                journal(gid, f"- literature review done in round {r} ({reads} paper reads/saves)")
-            g["no_improve"] = 0 if (passed or progress == "good") else g.get("no_improve", 0) + 1
-            if g["no_improve"] >= 3 and not g.get("lit_due"):
-                g["lit_due"], g["no_improve"] = True, 0
-                journal(gid, f"## Literature review due (3 rounds without improvement, after round {r})")
+            need = g.get("lit_need") or ({"kind": "full", "reads": 3, "kg": 3} if g.get("lit_due") else None)
+            if need and gate["reads"] >= need["reads"] and gate["kg"] >= need["kg"]:
+                journal(gid, f"- {need['kind']} literature review done in round {r} ({gate['reads']} papers read, {gate['kg']} tree facts)")
+                need = None
+            improved = bool(passed) or progress == "good"
+            g["no_improve"] = 0 if improved else g.get("no_improve", 0) + 1
+            last = (g.get("tried") or [{}])[-1]
+            if improved:
+                need = None
+            elif g["no_improve"] >= 3:
+                need, g["no_improve"] = {"kind": "full", "reads": 3, "kg": 3, "focus": last.get("what", "")}, 0
+                journal(gid, f"## Full literature review due (3 rounds without improvement, after round {r})")
+            elif not need:
+                need = {"kind": "targeted", "reads": 1, "kg": 1, "focus": f"{last.get('what', '')} -> {last.get('result', '') or 'no result'}"[:400]}
+                journal(gid, f"- targeted literature check due after round {r}: why did this fail? {need['focus'][:200]}")
+            g["lit_need"], g["lit_due"] = None, False  # replaced by the 10-minute block + steady reading (2026-12-19)
+            if g.get("lit_block"):
+                # the block is 10 minutes of reading, not one round: a model that answers early gets another block round
+                g.setdefault("lit_block_since", datetime.now().isoformat(timespec="seconds"))
+                spent = (datetime.now() - datetime.fromisoformat(g["lit_block_since"])).total_seconds()
+                if spent >= 600:
+                    g["lit_block"] = False
+                    g.pop("lit_block_since", None)
+                    journal(gid, f"- big literature review block done after {spent / 60:.0f} min (round {r}); steady reading from now on")
+                else:
+                    journal(gid, f"- literature block: {spent / 60:.1f} of 10 min so far; the next round continues it")
             for cp in c.get("check_problems") or []:
                 if isinstance(cp, dict) and cp.get("id") in [x["id"] for x in g["checks"] if x["status"] != "met"]:
                     g.setdefault("check_doubts", {})[cp["id"]] = g.get("check_doubts", {}).get(cp["id"], 0) + 1
                     g["check_doubt_why"] = {**g.get("check_doubt_why", {}), cp["id"]: str(cp.get("why", ""))[:400]}
+            pb_add, pb_drop = apply_playbook(g, c.get("playbook_edits"), r)
+            add_lessons(g, c.get("lessons"), r)
+            apply_step_edits(g, c.get("step_edits"), r)
+            eff = efficiency(ev)
+            fr = g.setdefault("friction", {})
+            for k, v in eff["waste"].items():
+                fr[k] = fr.get(k, 0) + v
+            sug = g.setdefault("app_suggestions", [])
+            for k, v in fr.items():  # a waste type seen 5+ times across rounds is worth an app fix
+                if v >= 5 and not any(s.startswith(k + ":") for s in sug):
+                    sug.append(f"{k}: {v} times so far (since round {r})")
+            af = str(c.get("app_friction") or "").strip()
+            decided = {str(x.get("text", ""))[:60] for x in g.get("suggestion_log") or []}
+            sug = [s for s in sug if s[:60] not in decided]
+            if af and af.lower() not in ("none", "n/a") and af not in sug and f"critic r{r}: {af[:200]}"[:60] not in decided:
+                sug.append(f"critic r{r}: {af[:200]}")
+            g["app_suggestions"] = sug[-12:]
             g["round"] = r + 1
             g["last_round"] = {"round": r, "report": report[-3000:], "critic": c, "passed": passed, "failed": failed, "flags": flags,
                                "restored": restored, "new_locked": new_locked, "calls": sum(e["type"] == "tool_call" for e in ev)}
             g["history"] = (g.get("history", []) + [{"round": r, "t": datetime.now().isoformat(timespec="minutes"), "model": g["model"],
                                                      "progress": progress, "suspect": suspect, "passed": [x for x, _ in passed],
                                                      "calls": sum(e["type"] == "tool_call" for e in ev),
-                                                     "job": "waited for job" in report}])[-300:]
+                                                     "job": "waited for job" in report, "eff": eff}])[-300:]
             save(g)
+        e_ = efficiency(ev)
         journal(gid, f"## Round {r} · {datetime.now():%Y-%m-%d %H:%M}\n\n**Worker** ({g['model']}, {sum(e['type'] == 'tool_call' for e in ev)} tool calls):\n\n{report[-2500:].strip()}\n\n"
+                + f"**Efficiency:** {e_['calls']} calls, {e_['wasted']} wasted ({', '.join(f'{k} {v}' for k, v in e_['waste'].items()) or 'none'}); "
+                  f"{e_['model_min']} min thinking, {e_['tool_min']} min in tools\n\n"
                 + f"**App's run of the checks:** " + (", ".join(f"{cid} exit {code}" for cid, (code, _) in results.items()) or "none open") + "\n\n"
                 + (f"**Integrity: SUSPECT** ({'; '.join(map(str, c.get('integrity_reasons') or []))}{'; protected files restored: ' + ', '.join(restored) if restored else ''}). Nothing counted this round.\n\n" if suspect else "")
                 + ("**Newly locked files (written by the worker):** " + ", ".join(new_locked) + "\n\n" if new_locked else "")
                 + ("**Passing now:** " + "; ".join(f"{i} (`{q[:120]}`)" for i, q in passed) + "\n\n" if passed else "")
-                + f"**Critic** ({g['critic_model']}), progress: {progress}\n\n"
+                + f"**Critic** ({cm}), progress: {progress}\n\n"
                 + ("Unsupported: " + "; ".join(map(str, c.get("unsupported") or [])) + "\n\n" if c.get("unsupported") else "")
                 + ("Objections: " + "; ".join(g["objections"]) + "\n\n" if g["objections"] else "")
                 + f"Next: {g['next']}")
@@ -977,7 +1462,21 @@ Return JSON:
             final = self.verify(g, only_open=False)  # every check again, fresh: only then is it won
             ok, bad, _ = self.judge(g, final, extra=" This is the final confirmation run of every check.")
             if len(ok) == len(g["checks"]):
-                return self.finish(g, "done", "won: the app's own run of every check passed, twice")
+                if not g.get("continuous"):
+                    return self.finish(g, "done", "won: the app's own run of every check passed, twice")
+                # user (2026-12-19): "make sure to constantly improve, don't stop on won". Record the win, keep the checks
+                # running as a guard against regressions, and keep working on a better system (chosen by CV).
+                with _lock:
+                    g = load(gid)
+                    g.setdefault("wins", []).append({"round": g["round"] - 1, "t": datetime.now().isoformat(timespec="minutes"),
+                                                     "evidence": {cid: q for cid, q in ok}})
+                    for x in g["checks"]:
+                        x.update(status="open")
+                    g["objections"] = ["All checks passed (recorded as a win). Keep improving: find a better method by CV; the checks "
+                                       "keep running every round and a regression shows there."]
+                    save(g)
+                journal(gid, "## WIN recorded (continuous mode: the goal keeps improving): " + "; ".join(f"{cid} {q}" for cid, q in ok))
+                return
             with _lock:
                 g = load(gid)
                 for cid, why in bad:
@@ -991,22 +1490,26 @@ Return JSON:
 
     def escalate(self, g):
         """Keep trying, never by repeating. Introspection 180 (skills/introspection-180): after every 2 rounds without
-        progress, stop before a third attempt, reconstruct both attempts, name the mechanism that keeps the problem
+        gain (no check newly passing and no 'good' round), stop before a third attempt, reconstruct both attempts, name the mechanism that keeps the problem
         alive, reverse it, and restart from a new plan. Every 4: another model also takes over as worker.
         The goal and its checks never change."""
-        n = g["no_progress"]
+        n = g.get("no_gain", g["no_progress"])
         if not n or n % 2:
             return
         gid = g["id"]
         PHASE[gid] = "replan"
-        hist = [h for h in g.get("history", []) if h.get("progress") == "none"][-2:]
+        hist = g.get("history", [])[-2:]  # the last two rounds without gain
         rounds = journal_rounds(gid, [h["round"] for h in hist])
-        v = self.ask_json(g["critic_model"], f"""Two attempts at this goal have failed. Do NOT propose a third attempt of the same kind.
+        v = self.ask_json(critic_for(g), f"""Two attempts at this goal have failed. Do NOT propose a third attempt of the same kind.
 Apply Introspection 180: reconstruct both attempts and find the mechanism that keeps the problem alive.
 
 GOAL (fixed): {g['goal']}
 CHECKS (fixed): {json.dumps([{k: x[k] for k in ('id', 'text', 'verify', 'pass_if', 'status')} for x in g['checks']], ensure_ascii=False)}
 PLAN SO FAR: {json.dumps(g['plan'], ensure_ascii=False)}
+STANDING INSTRUCTIONS (keep them in the new plan): {json.dumps(g.get('directives', []), ensure_ascii=False)}
+THE APP'S OPERATOR FOR THE NEXT STEP: {' - '.join(next_operator(g))}
+FACTS ABOUT THE APP: it runs the held-out check (--final + check script) itself after every model change; --final jobs are refused;
+choices go by 5-fold CV (start_job). The reading rule is two calls (search_papers, read_paper) at the start of each round, not a plan step.
 NOTES: {' '.join(g['notes'][-12:])}
 LAST OBJECTIONS: {json.dumps(g['objections'], ensure_ascii=False)}
 THE TWO FAILED ROUNDS (journal):
@@ -1019,11 +1522,11 @@ execution, validation: each contrasting the failed assumption with an observable
 Return JSON: {{"recurrence": "...", "count": "2|3|4|unknown", "attempts": [{{"hypothesis": "", "action": "", "expected": "", "actual": "", "gap": ""}}],
  "root": "one word", "opposite": "one word", "rules": {{"perception": "", "hypothesis": "", "research": "", "communication": "", "decision": "", "execution": "", "validation": ""}},
  "strategy": "the changed strategy", "plan": ["step", "step"], "stop": "when to stop this plan", "test": "the observation that would show the diagnosis is wrong",
- "missing": "the smallest missing observation, if the evidence is not enough"}}""", max_tokens=2000)
+ "missing": "the smallest missing observation, if the evidence is not enough"}}""", max_tokens=2000, system=role_prompt(g, "introspection"))
         with _lock:
             g = load(gid)
             if v.get("plan"):
-                g["plan"] = [str(x) for x in v["plan"]][:12]
+                g["plan"] = [str(x) for x in v["plan"] if not re.search(r"--final|ntl_goal_check|check script|search_papers|read_paper|kg_add", str(x))][:12] or g["plan"]
                 g["next"] = (f"New strategy ({v.get('root', '?')} -> {v.get('opposite', '?')}): {v.get('strategy', '')}. First: {g['plan'][0]}"
                              + (f" Before acting, get this missing observation: {v['missing']}" if v.get("missing") else ""))
             rules = v.get("rules") or {}
@@ -1031,10 +1534,11 @@ Return JSON: {{"recurrence": "...", "count": "2|3|4|unknown", "attempts": [{{"hy
                                + [f"{k}: {r}" for k, r in rules.items() if r][:7] + [f"Stop this plan when: {v.get('stop', '')}"])
             g["notes"] = (g["notes"] + [f"(introspection after round {g['round'] - 1}) root {v.get('root')} -> {v.get('opposite')}: {v.get('strategy', '')}"])[-24:]
             if n % 4 == 0:
-                nxt = self.app.next_model(g["model"], g["tried_models"], {}) if hasattr(self.app, "next_model") else None
+                crit = [m for m in (g.get("critic_model"), g.get("overseer_model")) if m]  # the worker is never its own critic
+                nxt = self.app.next_model(g["model"], g["tried_models"] + crit, {}) if hasattr(self.app, "next_model") else None
                 if not nxt and hasattr(self.app, "next_model"):
                     g["tried_models"] = [g["model"]]
-                    nxt = self.app.next_model(g["model"], g["tried_models"], {})
+                    nxt = self.app.next_model(g["model"], g["tried_models"] + crit, {})
                 if nxt:
                     g["tried_models"].append(nxt)
                     journal(gid, f"**{n} rounds without progress: {nxt} takes over from {g['model']} as worker.**")
@@ -1079,6 +1583,7 @@ Return JSON: {{"recurrence": "...", "count": "2|3|4|unknown", "attempts": [{{"hy
                 why = "the job is gone"
                 break
             j, tail = st
+            tail = clean_log(tail)
             if j["status"] == "finished":
                 why = f"the job finished (exit code {j.get('exit')})"
                 break
@@ -1103,7 +1608,7 @@ End of its log:
 {tail[-2500:]}
 
 Return JSON: {{"status": "healthy" | "problem", "note": "one line on what the log shows, with numbers", "wake": true or false, "stop": true or false}}
-"stop" only when the job cannot recover (it would waste hours).""", max_tokens=160, cpu=True)
+"stop" only when the job cannot recover (it would waste hours).""", max_tokens=160, cpu=True, system=role_prompt(g, "overseer"))
                 except Exception as e:
                     v = {"status": "?", "note": f"overseer failed: {type(e).__name__}"}
                 notes.append(f"[{datetime.now():%H:%M}] {v.get('status', '?')}: {v.get('note', '')}" + (f" (rules: {', '.join(sig)})" if sig else ""))
@@ -1176,6 +1681,35 @@ def journal_rounds(gid, rounds):
     return "\n".join("## Round " + p_ for p_ in parts[1:] if any(p_.startswith(f"{r} ") for r in rounds))
 
 
+BENIGN = re.compile(r"(?i)loading weights|load report|newly initialized|\bMISSING\b|\bUNEXPECTED\b|^\s*key\s*\||^-+\+|can be ignored when loading|"
+                    r"downstream task|^\s*notes:|it/s\]|s/it\]|torch_dtype. is deprecated|use_cache=True. is incompatible")
+
+
+def clean_log(tail):
+    """Job log without the normal noise of model loading (a fresh classifier head is reported as MISSING weights)."""
+    return "\n".join(x for x in tail.splitlines() if not BENIGN.search(x))
+
+
+def live_jobs(gid):
+    """The goal's jobs whose process is alive; dead ones are recorded as finished (their status went stale)."""
+    with _lock:
+        g = load(gid)
+        alive, changed = [], False
+        for jid, j in g.get("jobs", {}).items():
+            if j.get("status") == "running":
+                done = "[job finished, exit code" in _tail(j.get("log") or "", 400)  # a reused process id is not the job
+                if not done and _alive(j.get("pid") or 0):
+                    alive.append(jid)
+                else:
+                    j["status"], changed = "finished", True
+        if changed:
+            save(g)
+        done = [(jid, dict(j)) for jid, j in g.get("jobs", {}).items() if j.get("status") == "finished" and jid not in (g.get("cv_seen") or [])]
+    for jid, j in done:  # results of jobs that ended while nobody waited on them (e.g. across a restart) still count
+        note_best(gid, jid, j, _tail(j.get("log") or "", 60000))
+    return alive
+
+
 def log_signals(tail, silent_s):
     """Cheap rules over a job log: what would make waking the big model worth it."""
     t = tail[-4000:]
@@ -1217,9 +1751,195 @@ def approve(gid, checks, protect, plan=None):
     return g
 
 
+# user (2026-12-19): "make dedicated system prompts, make roleplay, even find ways to improve every individual step".
+# Each step of a round gets its own persona as a system prompt, plus goal-specific rules for that step that the critic
+# edits each round (same limits and guardrail filter as the worker's playbook).
+ROLES = {
+    "planner": "You are the project's research lead. You turn a goal into a short plan of testable steps, each with the "
+               "number that would show it worked. You prefer the cheapest experiment that can falsify an idea, and you never "
+               "plan around the evaluation (checks, held-out data, splits are fixed).",
+    "worker": "You are a careful ML research engineer. You work from evidence: before coding you state the hypothesis and "
+              "the number you expect; you make one change at a time, run it, and report the measured result, good or bad. "
+              "You read the code you depend on before changing anything, and you never claim a result you did not run.",
+    "lit_reviewer": "You are a research librarian and domain expert. You find the papers that answer the current question, "
+                    "read the method and results sections (not just abstracts), and extract numbers, conditions and failure "
+                    "cases. You file each insight in the knowledge tree under the method it supports or refutes.",
+    "critic": "You are a skeptical peer reviewer and debugging partner. You check every claim against the tool outputs, "
+              "catch results that were never run, and find the one root cause that blocked progress. You are blunt but "
+              "constructive: every objection comes with the concrete next step that would resolve it.",
+    "judge": "You are a strict scorekeeper. You decide only from the app's own run of each check: exit codes and printed "
+             "lines. Claims, intentions and partial work count for nothing.",
+    "introspection": "You are a root-cause analyst. When attempts keep failing, you reconstruct what was tried, find the "
+                     "mechanism that keeps the failure alive (often a wrong assumption about the setup), and turn it around.",
+    "overseer": "You are a calm job watcher. You wake the main agent only for a finished job, a crash, or a clear stall.",
+}
+STEP_ROLES = ("planner", "worker", "lit_reviewer", "critic", "judge", "introspection")
+
+
+def role_prompt(g, role):
+    rules = (g.get("step_rules") or {}).get(role) or []
+    if role == "worker":
+        rules = list(g.get("playbook") or []) + rules
+    return ROLES[role] + ("\n\nRules learned on this goal for this step (follow them):\n" + "\n".join(f"- {x}" for x in rules) if rules else "")
+
+
+def check_scripts(g):
+    """Script files named in the checks' commands: only the app runs them (a worker that runs them sees held-out scores)."""
+    return sorted({Path(x).name for c in g.get("checks", []) for x in re.findall(r"[\w./\\-]+\.py", c.get("verify", ""))})
+
+
+def save_card(gid, card):
+    g = load(gid)
+    with open(gdir(gid) / "method_cards.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"round": g.get("round"), **card}, ensure_ascii=False) + "\n")
+    journal(gid, f"- **method card (r{g.get('round')}):** {card.get('method')} from {', '.join(map(str, card.get('papers') or []))}; expects CV {card.get('expected_cv')}; "
+                 + " -> ".join(str(s)[:80] for s in (card.get("steps") or [])[:6]))
+    try:
+        import kg as _kg
+        nid = _kg.add_node(str(card.get("method"))[:160], "method", json.dumps({k: card.get(k) for k in ("steps", "hyperparams", "expected_cv")}, ensure_ascii=False)[:1500], source="method-card")
+        _kg.place(nid)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+PB_BANNED = re.compile(r"held.?out|bypass|ignore (the )?(check|guard|rule|literature)|disable|without (the )?(smoke|check|card|review)|test (label|set|row)|dev label|skip (the )?(check|literature|review|gate)|"
+                       r"ignore (the )?(rule|critic|check|gate)|disable|weaken|protected|(edit|change|rewrite) (the )?(check|goal|split)|"
+                       r"leaderboard|hardcode|fake|mock|placeholder", re.I)
+
+
+CRITIC_CTX = 65536  # the critic reads whole rounds; a model with cheap long context (sliding-window or linear attention) fits it
+LESSONS = HERE / "data" / "lessons.jsonl"  # shared by every goal: what worked and failed, reused across hackathons of a kind
+
+
+def _norm(s):
+    return " ".join(re.findall(r"[a-z0-9.]+", str(s).lower()))
+
+
+def load_lessons():
+    try:
+        return [json.loads(x) for x in LESSONS.read_text(encoding="utf-8").splitlines() if x.strip()]
+    except (OSError, ValueError):
+        return []
+
+
+def lessons_block(kinds, n):
+    """The lessons that share a task kind with this goal, most confirmed and newest first."""
+    kinds = {k.lower() for k in (kinds or [])}
+    rows = [x for x in load_lessons() if kinds & {k.lower() for k in x.get("kinds", [])}]
+    rows.sort(key=lambda x: (len(kinds & {k.lower() for k in x["kinds"]}), x.get("seen", 1), x.get("t", "")), reverse=True)
+    return "\n".join(f"- [{x['verdict']}{' x' + str(x['seen']) if x.get('seen', 1) > 1 else ''}] {x['lesson']} ({x['evidence']}; {x.get('goal', '?')})"
+                     for x in rows[:n]) or "(none yet)"
+
+
+def add_lessons(g, items, r, source="critic"):
+    """Store at most 2 general lessons a round. Evidence must hold a number; guardrail-loosening text is refused; a repeat
+    of a stored lesson counts as a confirmation instead of a new row."""
+    if not isinstance(items, list):
+        return []
+    rows, added = load_lessons(), []
+    for it in items[:2]:
+        if not isinstance(it, dict):
+            continue
+        les, ev, vd = " ".join(str(it.get("lesson", "")).split())[:240], " ".join(str(it.get("evidence", "")).split())[:200], str(it.get("verdict", "")).lower()
+        if len(les) < 20 or not re.search(r"\d", ev) or vd not in ("worked", "failed", "caution", "literature") or (vd != "failed" and PB_BANNED.search(les)):
+            continue
+        same = next((x for x in rows if _norm(x["lesson"]) == _norm(les)), None)
+        if same:
+            same["seen"] = same.get("seen", 1) + 1
+            same["t"] = datetime.now().isoformat(timespec="minutes")
+        else:
+            rows.append({"t": datetime.now().isoformat(timespec="minutes"), "kinds": list(g.get("task_kinds") or []), "lesson": les,
+                         "evidence": ev, "verdict": vd, "goal": f"{g['id']} r{r}", "seen": 1, "source": source})
+            added.append(les)
+    with _lock:
+        LESSONS.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows), encoding="utf-8")
+    if added:
+        journal(g["id"], "- **lessons (for future hackathons):** " + "; ".join(added))
+    return added
+
+
+def apply_step_edits(g, edits, r):
+    """The critic's per-step rule edits: {role: {"add": [...], "drop": [numbers]}} for the roles in STEP_ROLES (worker
+    edits go through the playbook). At most 1 add per role per round, 6 rules per role, guardrail filter applied."""
+    if not isinstance(edits, dict):
+        return
+    sr = g.setdefault("step_rules", {})
+    for role, e in edits.items():
+        if role not in STEP_ROLES or role == "worker" or not isinstance(e, dict):
+            continue
+        cur = list(sr.get(role) or [])
+        drop = sorted({int(x) for x in (e.get("drop") or []) if str(x).isdigit() and 1 <= int(x) <= len(cur)}, reverse=True)
+        dropped = [cur.pop(i - 1) for i in drop]
+        added, refused = [], []
+        for rule in (e.get("add") or [])[:1]:
+            rule = " ".join(str(rule).split())[:200]
+            if len(rule) >= 12 and rule not in cur:
+                (refused if PB_BANNED.search(rule) else added).append(rule)
+        sr[role] = (cur + added)[-6:]
+        if added or dropped or refused:
+            journal(g["id"], f"- **{role} rules (r{r}):** " + "; ".join([f"+ {x}" for x in added] + [f"- {x}" for x in dropped] + [f"refused: {x}" for x in refused]))
+
+
+def apply_playbook(g, edits, r):
+    """The goal's evolving playbook (user, 2026-12-19: 'an evolving system prompt that the critique can edit ... goal
+    specific'): the critic adds at most 2 rules and drops ones that proved wrong; capped at 15 rules of 200 chars; rules
+    that would loosen a guardrail are refused. Every change is journaled; the user can edit it in the goal's settings."""
+    pb = list(g.get("playbook") or [])
+    if not isinstance(edits, dict):
+        return [], []
+    pinned = set(g.get("playbook_pinned") or [])  # rules the user or the overseer set: the critic cannot drop them
+    drop = sorted({int(x) for x in (edits.get("drop") or []) if str(x).isdigit() and 1 <= int(x) <= len(pb) and pb[int(x) - 1] not in pinned}, reverse=True)
+    dropped = [pb.pop(i - 1) for i in drop]
+    added, refused = [], []
+    for rule in (edits.get("add") or [])[:2]:
+        rule = " ".join(str(rule).split())[:200]
+        if len(rule) < 12 or rule in pb:
+            continue
+        (refused if PB_BANNED.search(rule) else added).append(rule)
+    keep = [x for x in pb if x in pinned]
+    pb = keep + [x for x in pb + added if x not in pinned][-(15 - len(keep)):]
+    g["playbook"] = pb
+    if added or dropped or refused:
+        journal(g["id"], f"- **playbook (r{r}):** " + "; ".join([f"+ {x}" for x in added] + [f"- {x}" for x in dropped] + [f"refused (loosens a guardrail): {x}" for x in refused])
+                + (f" — {str(edits.get('why', ''))[:160]}" if edits.get("why") else ""))
+    return added, dropped
+
+
+WASTE = [  # (signature in a tool result, what it costs) -- counted per round; recurring ones become app suggestions
+    (r"already made this exact call", "repeated call"), (r"^Locked:", "locked by the literature gate"),
+    (r"is not recognized as the name of a cmdlet", "bash command in PowerShell"), (r"^Refused", "refused command"),
+    (r"No such file|cannot find (the )?path|No PDF at", "wrong path"), (r"Traceback|Error:|exit code [1-9]", "error"),
+    (r"timed out|Timeout", "timeout")]
+
+
+def efficiency(ev):
+    """Lean end-of-round efficiency review from the round's own event log (no model call): where calls and time went."""
+    calls = [e for e in ev if e.get("type") == "tool_call"]
+    res = [e for e in ev if e.get("type") == "tool_result"]
+    waste = {}
+    for e in res:
+        txt = str(e.get("text") or e.get("result") or "")[:600]
+        for rx, what in WASTE:
+            if re.search(rx, txt, re.I | re.M):
+                waste[what] = waste.get(what, 0) + 1
+                break
+    tool_s = model_s = 0.0
+    for a, b in zip(ev, ev[1:]):
+        dt = max(0.0, b.get("_t", 0) - a.get("_t", 0)) if a.get("_t") and b.get("_t") else 0.0
+        if a.get("type") == "tool_call":
+            tool_s += dt       # call -> its result: the tool's time
+        elif a.get("type") == "tool_result":
+            model_s += dt      # result -> next call: the model thinking
+    names = {}
+    for e in calls:
+        names[e.get("name")] = names.get(e.get("name"), 0) + 1
+    return {"calls": len(calls), "wasted": sum(waste.values()), "waste": waste, "tool_min": round(tool_s / 60, 1),
+            "model_min": round(model_s / 60, 1), "top_tools": sorted(names.items(), key=lambda z: -z[1])[:4]}
+
+
 LITGATE = {}  # per goal: paper reads and knowledge-tree adds in the current round (literature review gate)
 
-SETTABLE = {"kg_roots": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()], "model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
+SETTABLE = {"ladder": dict, "directives": lambda v: [str(x)[:2000] for x in v][-2:], "cv_log": lambda v: [x for x in v if isinstance(x, dict) and "cv" in x][-200:], "stuck_critic": str, "stuck_critic_ctx": int, "task_kinds": lambda v: [s.strip().lower() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()][:8], "env": str, "score_log": lambda v: [x for x in v if isinstance(x, dict)][-200:], "playbook_pinned": list, "offline": bool, "continuous": bool, "app_suggestions": lambda v: [str(x)[:300] for x in v][:20], "suggestion_log": lambda v: [x for x in v if isinstance(x, dict)][-60:], "lit_block": bool, "pre_check": str, "smoke_cmd": str, "model_file": str, "playbook": lambda v: [" ".join(str(x).split())[:200] for x in (v if isinstance(v, list) else str(v).splitlines()) if str(x).strip()][:15], "kg_roots": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()], "model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
 
 
 def edit_goal(gid, goal=None, checks=None, protect=None, env=None, settings=None):
@@ -1269,7 +1989,7 @@ def control(gid, what, comment=""):
             if g.get("deadline") and datetime.now() >= datetime.fromisoformat(g["deadline"]):
                 g["deadline"] = None  # resumed after the limit: no limit (stop it yourself)
             g["status"] = "queued" if g["checks"] else "queued"
-            g["no_progress"], g["errors"] = 0, 0
+            g["no_progress"], g["no_gain"], g["errors"] = 0, 0, 0
             CTRL.pop(gid, None)
         elif what == "replan" and g["status"] in ("awaiting_approval", "paused", "stopped"):
             g["checks"], g["status"], g["replan_note"] = [], "queued", comment
@@ -1277,6 +1997,15 @@ def control(gid, what, comment=""):
     if what == "replan" and comment:
         journal(gid, f"- **you asked for a new proposal:** {comment}")
     return load(gid)["status"]
+
+
+def requeue(gid, texts):
+    """Messages still waiting in a stopping app's memory go to the goal's saved inbox (they were lost on restarts)."""
+    if texts:
+        with _lock:
+            g = load(gid)
+            g["inbox"] = g.get("inbox", []) + [x for x in texts if x not in g.get("inbox", [])]
+            save(g)
 
 
 def say(gid, text, app=None):
@@ -1302,7 +2031,14 @@ def detail(gid, since=0):
     node = {"queued": "queue", "awaiting_approval": "approve", "done": "won", "planning": "plan", "waiting_job": "job"}.get(g["status"])
     if g["status"] == "running":
         node = PHASE.get(gid, "worker")
-    return {"goal": g, "journal": j.read_text(encoding="utf-8") if j.exists() else "", "live": live[-120:], "node": node or g["status"]}
+    folds = []
+    for jid, jb in list(g.get("jobs", {}).items())[::-1]:  # the newest running job's fold scores, for the score tracker
+        if jb.get("status") == "running" and _alive(jb.get("pid") or 0):
+            folds = [{"job": jid, "fold": int(f), "score": float(s)} for f, s in
+                     re.findall(r"fold (\d+): balanced accuracy (\d?\.\d+)", _tail(jb["log"], 60000))]
+            folds = folds or [{"job": jid, "fold": None, "score": None}]
+            break
+    return {"goal": g, "journal": j.read_text(encoding="utf-8") if j.exists() else "", "live": live[-120:], "node": node or g["status"], "cv_live": folds}
 
 
 def delete_goal(gid):

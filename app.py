@@ -171,10 +171,28 @@ class ClientGone(Exception):
     """The browser window went away mid-answer."""
 
 
+def _exit_soon(delay=0.5):
+    """Exit for sure: session clean-up gets 5 s, then the process ends even if a session hangs (a copy that stayed
+    alive after a restart kept driving the same goal alongside the new one)."""
+    def go():
+        try:  # messages typed to a goal while its worker ran are kept for the next round
+            with INBOX_LOCK:
+                waiting = {k[5:]: [i.get("text", "") for i in v if i.get("text")] for k, v in INBOX.items() if k.startswith("goal-") and v}
+            for gid, texts in waiting.items():
+                goals.requeue(gid, texts)
+        except Exception:  # noqa: BLE001  (never block the exit)
+            pass
+        t = threading.Thread(target=workbench.kill_all, daemon=True)
+        t.start()
+        t.join(5)
+        os._exit(0)
+    threading.Timer(delay, go).start()
+
+
 def _restart_now():
     subprocess.Popen([sys.executable, str(HERE / "app.py")], cwd=str(HERE), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                      stdout=open(HERE / "bridge.log", "a"), stderr=subprocess.STDOUT, env=dict(os.environ, BRIDGE_RESTART="1"))
-    threading.Timer(0.5, lambda: (workbench.kill_all(), os._exit(0))).start()
+    _exit_soon(0.5)
 
 
 ALT_MODELS = [m.strip() for m in os.environ.get(
@@ -229,16 +247,107 @@ def run_tool(name, args, opts):
         if gate is not None:
             if name in ("paper_reader", "read_paper"):
                 gate["reads"] += 1
+                # user (2026-12-19, "Yes, auto-add papers"): a paper the worker reads goes into the knowledge tree by itself
+                # (placed by the classifier) and counts as a tree fact; at least one fact must still be the worker's own kg_add.
+                res = run_tool(name, args, {**opts, "lit_gate": None})
+                key = str(a.get("path") or a.get("id") or a.get("paper") or a.get("query") or "")[:200]
+                seen = gate.setdefault("auto", [])
+                if key and key not in seen and not str(res).startswith(("No PDF", "Error", "error")):
+                    seen.append(key)
+                    if gate["kg"] < gate.get("need_k", 3) - 1:
+                        gate["kg"] += 1
+                    head = " ".join(str(res).split())[:300]
+                    label = re.sub(r"\.pdf$", "", Path(key).name) if ("/" in key or "\\" in key) else key
+                    m = re.search(r"Sections:\s*p\s*\d+\s+(.{10,140}?)(?:\s+p\s*\d+\s|$)", head)
+                    if m:
+                        label = f"{label}: {m.group(1).strip()}"
+                    def _auto(label=label, head=head):
+                        try:
+                            nid = kg.add_node(label[:200], "paper", "read by the goal worker; " + head, source="auto-read")
+                            kg.place(nid)
+                        except Exception:  # noqa: BLE001  (the tree is a helper: a failure here must not break the read)
+                            pass
+                    threading.Thread(target=_auto, daemon=True).start()
+                return res
             elif name == "kg_add":
                 gate["kg"] += 1
-            elif (name in ("write_file", "edit_file", "run_command", "start_job") or name in workbench.TOOL_NAMES) and (gate["reads"] < 3 or gate["kg"] < 3):
-                return (f"Locked: literature review first (user rule). So far {gate['reads']} of 3 papers read (paper_reader or "
-                        f"read_paper) and {gate['kg']} of 3 kg_add calls. Use search_papers / discover_papers, read the best "
-                        "papers, and kg_add what they show under the right subfield; then code is unlocked.")
+            elif (name in ("write_file", "edit_file", "run_command", "start_job") or name in workbench.TOOL_NAMES) and (gate["reads"] < gate.get("need_r", 3) or gate["kg"] < gate.get("need_k", 3)):
+                return (f"Locked: literature review first (user rule). So far {gate['reads']} of {gate.get('need_r', 3)} papers read (paper_reader or "
+                        f"read_paper) and {gate['kg']} of {gate.get('need_k', 3)} kg_add calls. Use search_papers / discover_papers, read the best "
+                        "papers (each paper read is added to the tree automatically), and kg_add at least one claim or result of your own "
+                        "under the right method or subfield; then code is unlocked.")
+        if opts.get("offline"):
+            net = ("discover_papers", "fetch_pdf", "fetch_data", "atlas_search", "atlas_expand", "atlas_download_pdfs", "atlas_ask",
+                   "atlas_extract", "browser_open", "browser_click", "browser_fill", "browser_read", "ask_claude")
+            txt = " ".join(str(v) for v in a.values()).lower()
+            if name in net or (name in ("run_command", "start_job", "terminal", "python") and re.search(r"\bkaggle\b|pip install|uv pip|git (clone|pull|push|fetch)|curl |wget |invoke-webrequest|huggingface-cli download|snapshot_download|ollama pull", txt)):
+                return ("Offline (no internet now, the user's rule): use only local things: search_papers / paper_reader on the local "
+                        "library, local models (Ollama, the Hugging Face cache: answerdotai/ModernBERT-large, bert-base-cased, the small LMs "
+                        "in the project's models folder), local data and installed packages. No Kaggle, no web, no downloads.")
+        cg = opts.get("code_gate")
+        if cg is not None:
+            # From the literature on weak coding agents (2026-12-19): design before code (PaperCoder), lint every edit and
+            # reject invalid ones (SWE-agent), a smoke test before the full run (Agentless), and only the app runs the checks.
+            txt = " ".join(str(v) for v in a.values())
+            if name in ("run_command", "start_job", "python", "terminal") and any(s in txt for s in cg["checks"]):
+                return f"Refused: only the app runs the goal's checks ({', '.join(cg['checks'])}); they score held-out data. Use the CV (smoke_test, then the full CV) to choose."
+            if name == "method_card":
+                miss = [k for k in ("method", "papers", "steps", "hyperparams", "expected_cv") if not a.get(k)]
+                if miss or len(a.get("steps") or []) < 2:
+                    return f"Card incomplete: give {', '.join(miss) or 'at least 2 steps'}. A card is the design the code must follow."
+                why = goals.card_blocked(cg["gid"])
+                if why:
+                    return why
+                goals.save_card(cg["gid"], a)
+                cg["card"] = True
+                return (f"Card saved and added to the knowledge tree. Now implement exactly this design in {cg['model_file']} "
+                        "(build_model() returns an object with fit/predict_proba/classes_), then call smoke_test.")
+            if name == "smoke_test":
+                if not cg["smoke_cmd"]:
+                    return "This goal has no smoke test set."
+                mfp = Path(guard.project_folder(opts.get("project")) or ".", cg["model_file"])
+                bad = goals.model_name_error(mfp.read_text(encoding="utf-8", errors="replace") if mfp.is_file() else "", guard.project_folder(opts.get("project")))
+                if bad:
+                    return "SMOKE FAIL: " + bad
+                unload_all()  # the smoke test may need the GPU: free it from the chat model (it reloads for the next step)
+                pr = subprocess.Popen(plat.shell_argv(cg["smoke_cmd"]), cwd=guard.project_folder(opts.get("project")) or None, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, env=workbench.env_vars(""), text=True, encoding="utf-8", errors="replace", **plat.popen_group_kwargs())
+                try:
+                    out, _ = pr.communicate(timeout=1200)
+                except subprocess.TimeoutExpired:
+                    plat.kill_tree(pr.pid)
+                    out = "timed out after 20 min: make the model faster or move heavy work to the full run"
+                cg["smoke_ok"] = pr.returncode == 0 and "SMOKE PASS" in (out or "")
+                return ("SMOKE PASS: the full CV may run now (start_job for anything over a few minutes).\n" if cg["smoke_ok"] else "SMOKE FAIL: fix the model file and call smoke_test again.\n") + (out or "")[-3500:]
+            target = str(a.get("path") or "").replace("\\", "/")
+            if name in ("write_file", "edit_file") and target.endswith(cg["model_file"].replace("\\", "/").split("/")[-1]) and not cg["card"]:
+                return f"Locked: write a method_card first (the design: method, papers, steps in order, hyperparameters, expected CV), then change {cg['model_file']}."
+            if name in ("write_file", "edit_file") and target.endswith(".py"):
+                pth = Path(target)
+                if not pth.is_absolute():
+                    pth = Path(guard.project_folder(opts.get("project")) or ".") / pth
+                before = pth.read_text(encoding="utf-8", errors="replace") if pth.exists() else None
+                res = run_tool(name, args, {**opts, "code_gate": None})
+                if pth.exists() and str(res).startswith(("Wrote", "diff")) or (pth.exists() and before != pth.read_text(encoding="utf-8", errors="replace")):
+                    try:
+                        compile(pth.read_text(encoding="utf-8", errors="replace"), str(pth), "exec")
+                    except SyntaxError as e:
+                        if before is None:
+                            pth.unlink()
+                        else:
+                            pth.write_text(before, encoding="utf-8")
+                        return (f"Edit REJECTED and reverted: it leaves {pth.name} with a syntax error at line {e.lineno}: {e.msg}\n"
+                                f"{(e.text or '').rstrip()}\nFix the snippet and try again.")
+                    if target.endswith(cg["model_file"].replace("\\", "/").split("/")[-1]):
+                        cg["dirty"], cg["smoke_ok"] = True, False
+                        res = str(res) + "\nNext: call smoke_test."
+                return res
+            if name in ("start_job",) and cg["dirty"] and not cg["smoke_ok"]:
+                return "Refused: the model file changed and smoke_test has not passed since. Call smoke_test first."
         if name == "restart_app":
             subprocess.Popen([sys.executable, str(HERE / "app.py")], cwd=str(HERE), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                              stdout=open(HERE / "bridge.log", "a"), stderr=subprocess.STDOUT, env=dict(os.environ, BRIDGE_RESTART="1"))
-            threading.Timer(3, lambda: (workbench.kill_all(), os._exit(0))).start()
+            _exit_soon(3)
             return "Restarting in 3 s; reload the page afterwards."
         if name in workbench.TOOL_NAMES:
             if not opts.get("code"):
@@ -271,9 +380,22 @@ def run_tool(name, args, opts):
                     return "Refused (unattended run): " + inst
                 if (inst or needs_ok(opts, "command", a["command"])) and not ask_approval(emit, "command", cwd + "> " + a["command"] + ("\n\n" + inst if inst else "")):
                     return "The user declined this command."
-                r = subprocess.run(plat.shell_argv(a["command"]), cwd=cwd, capture_output=True, env=workbench.env_vars(env_dir),
-                                   text=True, encoding="utf-8", errors="replace", timeout=min(int(a.get("timeout_s") or 600), int(opts.get("cmd_cap_s") or 10**6)), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                return "exit code " + str(r.returncode) + "\n" + (r.stdout + r.stderr)[-6000:]
+                # subprocess.run(timeout=) kills only the shell: its child (python ...) kept running and held the pipes,
+                # so a 300 s command hung for 2 h (2026-12-19). Kill the whole process tree on timeout.
+                lim = min(int(a.get("timeout_s") or 600), int(opts.get("cmd_cap_s") or 10**6))
+                pr = subprocess.Popen(plat.shell_argv(a["command"]), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      env=workbench.env_vars(env_dir), text=True, encoding="utf-8", errors="replace", **plat.popen_group_kwargs())
+                try:
+                    out, _ = pr.communicate(timeout=lim)
+                except subprocess.TimeoutExpired:
+                    plat.kill_tree(pr.pid)
+                    try:
+                        out, _ = pr.communicate(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        out = ""
+                    return (f"Timed out after {lim} s and was stopped (with everything it started). Output so far:\n{(out or '')[-4000:]}\n"
+                            "Long runs belong in start_job (it runs in the background and frees the GPU from the agent's model).")
+                return "exit code " + str(pr.returncode) + "\n" + (out or "")[-6000:]
             p = Path(a["path"])
             if not p.is_absolute() and proj:
                 p = Path(proj) / p  # relative paths are in the project, not in the app's folder
@@ -640,7 +762,7 @@ def lean_context(question, opts):
 
 
 def build_system(opts, sk, level):
-    system = SYSTEM + "\n\nSkills (load one with use_skill(name) when a task fits):\n" + skillmod.menu(sk)
+    system = (opts["role_system"] + "\n\n" if opts.get("role_system") else "") + SYSTEM + "\n\nSkills (load one with use_skill(name) when a task fits):\n" + skillmod.menu(sk)
     for name in opts.get("skills") or []:
         if name in sk:
             system += f"\n\nActive skill '{name}' (follow it):\n{sk[name]['body']}"
@@ -1543,7 +1665,7 @@ class H(BaseHTTPRequestHandler):
                 return self.send(400, {"error": f"{type(e).__name__}: {e}"})
         if self.path == "/api/shutdown":
             self.send(200, {"ok": True})
-            threading.Timer(0.5, lambda: (workbench.kill_all(), os._exit(0))).start()
+            _exit_soon(0.5)
             return
         if self.path == "/api/restart":
             if ACTIVE["n"] and not body.get("force"):
@@ -1555,7 +1677,7 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/api/restart_old":
             subprocess.Popen([sys.executable, str(HERE / "app.py")], cwd=str(HERE), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                              stdout=open(HERE / "bridge.log", "a"), stderr=subprocess.STDOUT, env=dict(os.environ, BRIDGE_RESTART="1"))
-            threading.Timer(0.5, lambda: (workbench.kill_all(), os._exit(0))).start()
+            _exit_soon(0.5)
             return
         if self.path == "/api/approve":
             if body.get("id") in APPROVALS:
@@ -1731,17 +1853,21 @@ def start_mcp():
 def main():
     global worker, goal_runner
     worker = tasks.Worker(sys.modules[__name__])
-    if os.environ.get("BRIDGE_NO_GOALS") != "1":
-        goal_runner = goals.Runner(sys.modules[__name__])
-    threading.Thread(target=start_mcp, daemon=True).start()
-    threading.Thread(target=build_index, daemon=True).start()
-    threading.Thread(target=hub.start, daemon=True).start()
+    srv = None
     for _ in range(40):  # after a self-restart the old process may still hold the port for a moment
         try:
             srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
             break
         except OSError:
             time.sleep(0.5)
+    if srv is None:  # another copy serves the port: exit before starting anything (a portless copy once ran goals unseen)
+        print(f"port {PORT} is taken by another copy of the app; exiting", flush=True)
+        os._exit(1)
+    if os.environ.get("BRIDGE_NO_GOALS") != "1":
+        goal_runner = goals.Runner(sys.modules[__name__])
+    threading.Thread(target=start_mcp, daemon=True).start()
+    threading.Thread(target=build_index, daemon=True).start()
+    threading.Thread(target=hub.start, daemon=True).start()
     print(f"Local Research Bridge on http://127.0.0.1:{PORT}", flush=True)
     srv.serve_forever()
 
