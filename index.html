@@ -182,7 +182,7 @@
 <header>
   <span class="brand">✻ Local Research Bridge</span>
   <nav id="tabs">
-    <button data-v="chatView" class="on">Chat</button><button data-v="libView">Library</button><button data-v="atlasView">Paper Atlas</button><button data-v="agentView">Skills &amp; Harnesses</button><button data-v="kgView">Graph</button><button data-v="goalView">Goals</button><button data-v="taskView">Timers</button><button data-v="ctxView">Context &amp; Memory</button><button data-v="modelView">Models</button><button data-v="setView">Settings</button>
+    <button data-v="chatView" class="on">Chat</button><button data-v="libView">Library</button><button data-v="atlasView">Paper Atlas</button><button data-v="agentView">Skills &amp; Harnesses</button><button data-v="kgView">Knowledge</button><button data-v="goalView">Goals</button><button data-v="taskView">Timers</button><button data-v="ctxView">Context &amp; Memory</button><button data-v="modelView">Models</button><button data-v="setView">Settings</button>
   </nav>
   <span class="right" id="hdr"></span>
   <button id="panelToggle" title="Toggle side panel (project files, apps, browser, tasks)" onclick="togglePanel()">☰</button>
@@ -228,6 +228,10 @@
 </div></section>
 
 <section id="kgView" class="view"><div class="wrap" style="max-width:1300px">
+  <div class="row"><b>Knowledge tree</b><span class="k">field › subfield › method › claim/paper › our results — what goal runs read and grow</span>
+    <label style="margin-left:auto"><input type="checkbox" id="kgAsGraph" onchange="kgMode()"> show as graph (advanced)</label></div>
+  <div id="kgOutline"><div class="row"><input id="kgOq" type="text" style="flex:1" placeholder="Find in the tree (keeps matching branches)"><button class="b" onclick="kgOut()">Find</button><span id="kgOStats" class="k"></span></div><div id="kgTree"></div></div>
+  <div id="kgGraphBox" style="display:none">
   <div class="row"><input id="kgQ" type="text" style="flex:1" placeholder="Filter: show nodes matching this text and their neighbours (empty = newest 300)"><button class="b" onclick="kgLoad()">Show</button><select id="kgCol"></select><button class="b" onclick="kgImport()">Import Atlas collection</button><span id="kgStats" class="k"></span></div>
   <div class="grid2"><svg id="kgSvg"></svg>
     <div>
@@ -237,6 +241,7 @@
       <div class="row"><input id="eEv" type="text" placeholder="evidence (paper id, file, quote)" style="flex:1"><button class="b" onclick="kgAddEdge()">Add</button></div>
       <div class="k">The model adds to this graph with kg_add (with evidence) and reads it with kg_query. Ask it e.g. "add the methods and datasets of these papers to the graph".</div>
     </div></div>
+  </div>
 </div></section>
 
 <section id="goalView" class="view"><div class="wrap">
@@ -348,7 +353,7 @@ let history = [], busy = false, models = [];
 const save = () => { localStorage.lrb = JSON.stringify(S); foot(); };
 function foot() { const fm = $('fModel'); if (models.length) fm.innerHTML = models.map(m => `<option ${m===S.model?'selected':''}>${esc(m)}</option>`).join(''); else fm.innerHTML = `<option>${esc(S.model)}</option>`; $('fDev').value=S.device; $('fCtx').value=S.ctx; $('fThink').textContent=S.think?'on':'off'; $('fTools').textContent=S.tools?'on':'off'; $('fClaude').textContent=S.claude?'on':'off'; $('fLevel').value=S.level; $('fLang').value=S.lang||'auto'; $('fMode').value=S.approval; $('fCode').textContent=S.code?'on':'off'; $('fBrowser').textContent=S.browser?'on':'off'; $('fSkills').textContent=S.skills.length?'skills: '+S.skills.join(', '):''; }
 async function post(url, body={}) { const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)}); return r.json(); }
-document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { document.querySelectorAll('#tabs button,.view').forEach(x => x.classList.remove('on')); b.classList.add('on'); $(b.dataset.v).classList.add('on'); if (b.dataset.v==='libView' && !$('libOut').dataset.done) lib(); if (b.dataset.v==='atlasView') cols(); ({agentView:agents, kgView:kgLoad, taskView:tLoad, ctxView:() => { ctxLoad(); pLoad(); }, goalView:gLoad})[b.dataset.v]?.(); });
+document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { document.querySelectorAll('#tabs button,.view').forEach(x => x.classList.remove('on')); b.classList.add('on'); $(b.dataset.v).classList.add('on'); if (b.dataset.v==='libView' && !$('libOut').dataset.done) lib(); if (b.dataset.v==='atlasView') cols(); ({agentView:agents, kgView:() => kgMode(), taskView:tLoad, ctxView:() => { ctxLoad(); pLoad(); }, goalView:gLoad})[b.dataset.v]?.(); });
 function say(html, cls='a') { const d = document.createElement('div'); d.className = cls; d.innerHTML = html; logw.appendChild(d); log.scrollTop = log.scrollHeight; return d; }
 
 function updShow(r) {
@@ -689,6 +694,18 @@ function runH(n) { const t = $('hT_' + n).value.trim(); if (!t) return; document
 // knowledge graph
 let G = {nodes:[], edges:[]}, P = {}, sel = null;
 const COL = {paper:'#8fb3d9', topic:'#7fb77e', method:'#d97757', concept:'#c9a66b', dataset:'#b48ead', metric:'#88c0d0', claim:'#e06c6c', person:'#a3be8c', project:'#ebcb8b'};
+const KG_ICON = {field:'🗂', subfield:'📁', method:'🔧', claim:'💬', paper:'📄', result:'📊', dataset:'🗃', metric:'📏'};
+function kgMode() { const g = $('kgAsGraph').checked; $('kgGraphBox').style.display = g ? '' : 'none'; $('kgOutline').style.display = g ? 'none' : ''; g ? kgLoad() : kgOut(); }
+function kgNode(n, depth) {
+  const head = `${KG_ICON[n.type]||'•'} <b>${esc(n.label)}</b> <span class="k">${esc(n.type)}${n.children.length ? ' · ' + (n.size-1) + ' below' : ''}${n.evidence ? ' · ' + esc(n.evidence) : ''}</span>`;
+  const notes = n.notes ? `<div class="k" style="margin:2px 0 4px 22px">${esc(n.notes)}</div>` : '';
+  if (!n.children.length) return `<div style="margin-left:${depth?18:0}px">${head}${notes}</div>`;
+  return `<details style="margin-left:${depth?18:0}px" ${depth < 1 || $('kgOq').value ? 'open' : ''}><summary>${head}</summary>${notes}${n.children.map(c => kgNode(c, depth+1)).join('')}</details>`;
+}
+async function kgOut() { const r = await (await fetch('/api/kg/outline?q=' + encodeURIComponent($('kgOq').value))).json();
+  $('kgOStats').textContent = `${r.total} nodes · ${r.roots.length} top-level branches${r.loose ? ' · ' + r.loose + ' not yet placed in the tree' : ''}`;
+  $('kgTree').innerHTML = r.roots.map(n => kgNode(n, 0)).join('') || '<div class="k">The tree is empty. Goal runs grow it as they read papers (kg_add), or ask in the chat: "add these papers\' methods to the knowledge tree".</div>'; }
+$('kgOq').addEventListener('keydown', e => { if (e.key === 'Enter') kgOut(); });
 async function kgLoad() { const r = await (await fetch('/api/kg?q=' + encodeURIComponent($('kgQ').value))).json(); G = r; $('kgStats').textContent = `${r.stats.nodes} nodes · ${r.stats.edges} edges in total`;
   const cs = await (await fetch('/api/atlas/collections')).json(); $('kgCol').innerHTML = cs.map(c => `<option value="${c.id}">${esc((c.query||c.id).slice(0,50))}</option>`).join('');
   const W = $('kgSvg').clientWidth || 800, H = 520; G.nodes.forEach(n => P[n.id] ||= {x: W/2 + (Math.random()-.5)*W*.8, y: H/2 + (Math.random()-.5)*H*.8});

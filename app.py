@@ -1511,6 +1511,8 @@ class H(BaseHTTPRequestHandler):
             if not p or not p.exists() or not store.allowed(p):
                 return self.send(404, {"error": "no PDF"})
             return self.send(200, p.read_bytes(), "application/pdf")
+        if u.path == "/api/kg/outline":
+            return self.send(200, kg.outline(q.get("q", "")))
         if u.path == "/api/kg":
             return self.send(200, kg.graph(int(q.get("limit", 300)), q.get("q", "")) | {"stats": kg.stats()})
         if u.path == "/api/tasks":

@@ -203,6 +203,42 @@ def tree(root, max_depth=5, max_children=14, max_chars=6000):
     return "\n".join(out) or f"(empty tree under {root})"
 
 
+def outline(q="", max_nodes=1500):
+    """The hierarchy as nested JSON for the Knowledge tab: roots are nodes with no tree parent (fields first);
+    each node: id, label, type, notes, evidence, children. q keeps only branches that match."""
+    with _con() as c:
+        node = {r["id"]: dict(r) for r in c.execute("SELECT id, label, type, notes FROM nodes")}
+        kids, has_parent = {}, set()
+        for r in c.execute("SELECT src, dst, rel, evidence FROM edges"):
+            if r["rel"] in TREE_REL:
+                kids.setdefault(r["dst"], []).append((r["src"], r["evidence"] or ""))
+                has_parent.add(r["src"])
+            elif r["rel"] == "tested_in_project":
+                kids.setdefault(r["src"], []).append((r["dst"], r["evidence"] or ""))
+                has_parent.add(r["dst"])
+    order = {"field": 0, "subfield": 1, "method": 2, "claim": 3, "paper": 4, "result": 5}
+    ql = q.lower().strip()
+    count = [0]
+
+    def build(n, ev, seen):
+        if n in seen or n not in node or count[0] > max_nodes:
+            return None
+        seen = seen | {n}
+        count[0] += 1
+        x = node[n]
+        ch = [y for y in (build(k, e, seen) for k, e in sorted(kids.get(n, []), key=lambda z: (order.get(node.get(z[0], {}).get("type"), 9), node.get(z[0], {}).get("label", "")))) if y]
+        hit = not ql or ql in (x["label"] + " " + (x.get("notes") or "")).lower()
+        if ql and not hit and not ch:
+            return None
+        return {"id": n, "label": x["label"], "type": x["type"], "notes": (x.get("notes") or "")[:400], "evidence": ev[:200],
+                "children": ch, "size": 1 + sum(y["size"] for y in ch)}
+    roots = [n for n in node if n not in has_parent and (n in kids or node[n]["type"] in ("field", "subfield"))]
+    roots.sort(key=lambda n: (order.get(node[n]["type"], 9), node[n]["label"]))
+    tree_ = [y for y in (build(r, "", set()) for r in roots) if y]
+    loose = sum(1 for n in node if n not in has_parent and n not in kids and node[n]["type"] not in ("field", "subfield"))
+    return {"roots": tree_, "loose": loose, "total": len(node)}
+
+
 # ---- automatic placement in the knowledge tree (2026-12-18, user: "add it a tool classifier ... such that it can build these
 # method trees on its own"). Design from the literature (abstracts read; in the paper library):
 #  - LLM-guided aspect classification beats plain clustering or direct prompting for scientific-paper taxonomies
