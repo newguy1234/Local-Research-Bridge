@@ -177,7 +177,7 @@ def _restart_now():
 
 
 ALT_MODELS = [m.strip() for m in os.environ.get(
-    "BRIDGE_ALT_MODELS", "qwen3-coder:30b,gemma4-31b:latest,qwen3.8:27b,gemma4-12b:latest,olmo-3.1:32b-instruct").split(",") if m.strip()]
+    "BRIDGE_ALT_MODELS", "qwen3:8b,hermes3:8b,qwen3-coder:30b,gemma4-31b:latest,qwen3.8:27b,gemma4-12b:latest,olmo-3.1:32b-instruct").split(",") if m.strip()]
 
 
 def _weights(name):
@@ -361,11 +361,11 @@ def run_tool(name, args, opts):
                 pdf = rec.get("library_pdf") if rec else None
                 if pdf and Path(pdf).exists():
                     h["pdf"] = Path(pdf).as_posix()
-            return rag.fmt_hits(hits, 1200)
+            return rag.fmt_hits(hits, 1200, a["query"])
         if name == "search_files":
             if not store.folders:
                 return "No folders are indexed yet: add one in the sidebar."
-            return rag.fmt_hits(store.files.search(a["query"], int(a.get("k") or 8)))
+            return rag.fmt_hits(store.files.search(a["query"], int(a.get("k") or 8)), query=a["query"])
         if name == "read_paper":
             r = store.records.get(a["id"]) or next((v for k, v in store.records.items() if a["id"] in k), None)
             if not r:
@@ -632,8 +632,8 @@ def lean_context(question, opts):
     hits = rag.search_multi(store.papers, qs, 8)
     if store.folders:
         hits += rag.search_multi(store.files, qs, 5)
-    hits = rag.compress(hits, question)
-    return "Sources retrieved for this question (cite by id; say if they do not answer it):\n\n" + rag.fmt_hits(hits, 900)
+    hits = rag.edge_order(rag.compress(hits, question))
+    return "Sources retrieved for this question (cite by id; say if they do not answer it):\n\n" + rag.fmt_hits(hits, 900, question)
 
 
 def build_system(opts, sk, level):
@@ -661,6 +661,9 @@ def build_system(opts, sk, level):
         system += "\n\nAnswer briefly: the answer first, then only the evidence needed."
     if opts.get("extra_system"):
         system += "\n\n" + opts["extra_system"]
+    lang = opts.get("_lang")
+    if lang in rag.LANG_RULE:  # last, so it is the freshest instruction (multilingual RAG drifts back to English)
+        system += "\n\n" + rag.CROSS_LINGUAL + "\n" + rag.LANG_RULE[lang]
     return system
 
 
@@ -940,6 +943,8 @@ def chat(body, emit):
              + ([CLAUDE_TOOL] if opts.get("claude") else []) + hub.ollama_tools()) if use_tools else []
     opts["_emit"] = emit
     opts["_session"] = f"goal-{opts['_goal']}" if opts.get("_goal") else (cid or "default")  # whose terminal / Python session
+    last_user = next((m.get("content") or "" for m in reversed(body["messages"]) if m.get("role") == "user"), "")
+    opts["_lang"] = opts.get("lang") if opts.get("lang") not in (None, "", "auto", "en") else ("" if opts.get("lang") == "en" else rag.lang_of(last_user))
     msgs = [{"role": "system", "content": build_system(opts, sk, level)}] + body["messages"]
     if (not level["tools"] or opts.get("preload", True)) and body["messages"] and body["messages"][-1]["role"] == "user" and len(body["messages"][-1]["content"]) < 4000:
         ctxt = lean_context(body["messages"][-1]["content"], opts)

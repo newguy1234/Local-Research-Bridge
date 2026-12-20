@@ -28,8 +28,50 @@ STOP = set("the a an of to in and or for on with by is are was were be as at fro
            " which these those can not no into than then also using use used".split())
 
 
+CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002a6df]+")
+CJK_STOP = set("的了是在和有我你他她它们這这那個个也都就不嗎吗呢吧啊嘅咗喺唔佢哋係")
+
+
+def cjk_tokens(text):
+    """Chinese has no spaces: index each character run as single characters plus overlapping pairs (bigrams),
+    the standard trick for keyword search over Chinese (Mandarin or Cantonese, Simplified or Traditional)."""
+    out = []
+    for run in CJK.findall(text):
+        out += [c for c in run if c not in CJK_STOP]
+        out += [run[i:i + 2] for i in range(len(run) - 1)]
+    return out
+
+
 def tokens(text):
-    return [t for t in TOKEN.findall(text.lower()) if t not in STOP and len(t) > 1]
+    low = text.lower()
+    toks = [t for t in TOKEN.findall(low) if t not in STOP and len(t) > 1]
+    return toks + cjk_tokens(low) if CJK.search(low) else toks
+
+
+CANTONESE = re.compile(r"[嘅咗喺哋嘢啲冇乜嚟噉咁畀俾睇咩唔佢]|点解|點解|边度|邊度|而家|系咪|係咪|唔该|唔該")
+TRAD_ONLY = re.compile(r"[這個們說會為們來時國學們與麼還進對開關經過認問題]")
+
+
+def lang_of(text):
+    """'yue' (Cantonese), 'zh-Hant', 'zh-Hans' or '' from the characters a message uses."""
+    cjk = sum(len(r) for r in CJK.findall(text or ""))
+    if cjk < 2 or cjk < 0.15 * len(re.sub(r"\s", "", text)):
+        return ""
+    if CANTONESE.search(text):
+        return "yue"
+    return "zh-Hant" if TRAD_ONLY.search(text) else "zh-Hans"
+
+
+LANG_RULE = {
+    "yue": "The user writes in Cantonese. Reply in written Cantonese (粵語書面語, Traditional characters, e.g. 係/嘅/咗/唔), "
+           "not Mandarin, for the whole answer, even when the sources are in English. Keep paper titles, ids and code as they are.",
+    "zh-Hant": "The user writes in Chinese with Traditional characters. Reply in Mandarin Chinese using Traditional characters "
+               "(繁體中文) for the whole answer, even when the sources are in English. Keep paper titles, ids and code as they are.",
+    "zh-Hans": "The user writes in Mandarin Chinese. Reply in Simplified Chinese (简体中文) for the whole answer, even when the "
+               "sources are in English. Keep paper titles, ids and code as they are.",
+}
+CROSS_LINGUAL = ("The paper library is mostly in English: when the question is in Chinese, call search_papers with English "
+                 "keywords as query and the Chinese wording in more_queries.")
 
 
 class BM25:
@@ -199,10 +241,35 @@ class Store:
         return any(p == r or p.startswith(r.rstrip("\\/") + os.sep) for r in roots)
 
 
-def fmt_hits(hits, width=700):
+def coverage(hits, query):
+    """Share of the query's terms found in the hits (0..1); low means the retrieval probably missed."""
+    qt = set(tokens(query))
+    if not qt or not hits:
+        return 0.0
+    got = set()
+    for h in hits:
+        got |= qt & set(tokens(h["title"] + " " + h["text"]))
+    return len(got) / len(qt)
+
+
+def edge_order(hits):
+    """Lost in the Middle (Liu et al., TACL 2024): models use the start and end of the context best, so put the
+    best hits there and the weakest in the middle. Input best-first; output 1st, 3rd, 5th ... 6th, 4th, 2nd."""
+    return hits[::2] + hits[1::2][::-1]
+
+
+def fmt_hits(hits, width=700, query=None):
     if not hits:
-        return "No matches."
+        hint = ""
+        if query and CJK.search(query) and not TOKEN.search(query.lower()):
+            hint = " The library is mostly English: search again with English keywords."
+        return "No matches." + hint
     out = []
+    if query:  # Corrective RAG / Chain-of-Note: say when the evidence is weak instead of letting the model lean on it
+        cov = coverage(hits, query)
+        if cov < 0.5:
+            out.append(f"[Low match: these results contain only {int(cov * 100)}% of the query's terms. They may not answer "
+                       "the question: reword the search (synonyms, English keywords) or say the sources do not cover it.]")
     for h in hits:
         t = re.sub(r"\s+", " ", h["text"])[:width]
         pdf_line = f"\npdf: {h['pdf']}" if h.get("pdf") else ""
