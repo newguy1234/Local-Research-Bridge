@@ -438,6 +438,25 @@ def pre_state(g):
         return None
 
 
+def auto_cv(g):
+    """The mechanical step no worker should be able to skip: when the model file has no 5-fold CV yet for its exact code,
+    the app starts that CV job itself (overnight 2026-12-20, smaller workers changed the model and never ran the CV).
+    The CV command is the pre-check without --final. Returns the tool's answer, or '' when nothing was started."""
+    pre = (g.get("pre_check") or "").strip()
+    if "--final" not in pre or not g.get("model_file") or live_jobs(g["id"]):
+        return ""
+    cmd = pre.replace(" --final", "")
+    mf = Path(guard.project_folder(g["project"]) or ".", g["model_file"])
+    if not mf.is_file():
+        return ""
+    fp = code_fingerprint(mf.read_text(encoding="utf-8", errors="replace"), quote_exe(env_python(cmd, g.get("env"))))
+    if any(j.get("fp") == fp for j in (g.get("jobs") or {}).values()):
+        return ""
+    out = run_tool("start_job", {"command": cmd, "name": f"auto_cv_r{g['round']}"}, {"_goal": g["id"]})
+    journal(g["id"], f"- the app started the 5-fold CV of the changed model itself: {out[:200]}")
+    return out
+
+
 def model_label(path):
     """What a job ran, from the first line of its model file's docstring (the last design card can be older than the code)."""
     try:
@@ -1089,6 +1108,9 @@ Return JSON: {{"checks": [{{"id": "C1", "pass": true or false, "evidence": "exac
         gid, r = g["id"], g["round"]
         with _lock:
             g = load(gid)
+            started = auto_cv(g)
+            if started.startswith("Job "):
+                g = load(gid)
             inbox, g["inbox"] = g["inbox"], []
             if inbox:  # the newest two instructions stay in every brief until newer ones replace them
                 g["directives"] = (g.get("directives", []) + inbox)[-2:]
