@@ -56,7 +56,13 @@ def notify(title, text):
         if plat.IS_MAC:
             s = lambda x: str(x).replace("\\", "\\\\").replace('"', '\\"')[:200]
             subprocess.Popen(["osascript", "-e", f'display notification "{s(text)}" with title "{s(title)}"'])
-        elif not plat.IS_WIN and plat.shutil.which("notify-send"):
+        elif plat.IS_WIN:  # a tray balloon via PowerShell (no extra packages), hidden console
+            s = lambda x: str(x).replace("'", "''")[:200]
+            ps = ("Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; "
+                  "$n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; "
+                  f"$n.ShowBalloonTip(8000, '{s(title)}', '{s(text)}', 'Info'); Start-Sleep 9; $n.Dispose()")
+            subprocess.Popen(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps], creationflags=plat.CREATE_NO_WINDOW)
+        elif plat.shutil.which("notify-send"):
             subprocess.Popen(["notify-send", title, text])
     except Exception:
         pass

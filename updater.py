@@ -78,7 +78,7 @@ def apply():
     msg = f"Updated {st['behind']} commits."
     if "requirements.txt" in changed.split():
         r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(HERE / "requirements.txt")],
-                           capture_output=True, text=True, timeout=1800)
+                           capture_output=True, text=True, timeout=1800, **({"creationflags": plat.CREATE_NO_WINDOW} if plat.IS_WIN else {}))
         msg += " Packages " + ("updated." if r.returncode == 0 else "failed to update: " + (r.stdout + r.stderr)[-300:])
     _last["result"] = None
     return dict(st, applied=True, behind=0, message=msg + " Restarting…")

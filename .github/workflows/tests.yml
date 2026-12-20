@@ -1,0 +1,35 @@
+name: tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install packages
+        run: python -m pip install -r requirements.txt
+      - name: Compile everything
+        run: python -m compileall -q .
+      - name: Tests (the ones that need no private paper library)
+        shell: bash
+        run: |
+          set -e
+          for t in tests/test_platform.py tests/test_goal_recovery.py tests/test_goal_template.py tests/test_goal_learning.py \
+                   tests/test_workflow.py tests/test_runner_workflow.py tests/test_study.py tests/test_memory_profile.py \
+                   tests/test_kg_outline.py tests/test_bridge_fixes.py tests/test_speed_queue.py _selftest.py; do
+            echo "::group::$t"; python "$t"; echo "::endgroup::"
+          done

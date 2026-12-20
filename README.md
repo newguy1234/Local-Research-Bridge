@@ -2,22 +2,30 @@
 
 A local research and coding assistant for Ollama models, with your paper library, Paper Atlas, folders, skills, harnesses, a knowledge graph, timers, a local browser and memory.
 
-- **Start:** double-click `Local Research Bridge.vbs` (or the desktop shortcut). The first start runs `setup.cmd`, which builds `.venv`.
-- **Stop:** close the window; the server keeps running in the background for timers. To stop it, run `.venv\Scripts\python.exe -c "import urllib.request;urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8790/api/shutdown',b'{}'))"` or end `pythonw.exe` in Task Manager.
-- **It edits itself:** switch `code` on in the footer and run the `improve-app` harness (or ask it to change something about itself). Edits need your approval in manual mode, are backed up in `data/backups`, and committed to this folder's own git history, so `git log` / `git checkout -- .` undo them.
-- **Data:** `data/` (knowledge graph, memory, timers and results, browser profile, Paper Atlas DB). The paper library stays on OneDrive (`ClaudePaperLibrary`); only its PDFs are readable.
-- **Requires:** Ollama running locally; Microsoft Edge for the window and the local browser.
+It runs on **Windows and macOS** (and Linux) from the same code; CI tests every push on all three.
 
-## macOS and Linux
+## Install and start
 
-- **Start:** run `./start-mac.command` (double-click it in Finder on a Mac). The first run builds `.venv`; it also starts
-  Ollama if it is installed but not running, then opens the app (native window if pywebview can start, else your browser).
-- **Differences from Windows:** commands run in bash instead of PowerShell; environments use `.venv/bin/python`; the local
-  browser uses Chrome or Edge if installed, else Playwright's Chromium (`.venv/bin/python -m playwright install chromium`);
-  the folder picker is the macOS dialog; goal runs keep the Mac awake with `caffeinate`. Timers only fire while the server
-  is running (there is no Task Scheduler wake-up).
-- **Model:** on a 16 GB Mac use an ~8B model such as `qwen3:8b`. If the selected model is not installed, the app now
-  falls back to an installed one and says so.
+| | Windows | macOS |
+|---|---|---|
+| Needs | [Ollama](https://ollama.com), Python 3.11+, Edge (built in) | [Ollama](https://ollama.com), Python 3.11+ |
+| First start | double-click `Local Research Bridge.vbs` (runs `setup.cmd`, builds `.venv`) | `./start-mac.command` (double-click in Finder; builds `.venv`) |
+| Desktop app | the `.vbs` file or a shortcut to it | `./make-mac-app.sh` → **Local Research Bridge** in `~/Applications` (Dock/Spotlight) |
+| Shell for commands | PowerShell | bash |
+| Python in envs | `.venv\Scripts\python.exe` | `.venv/bin/python` |
+| Goal notifications | tray balloon | Notification Center |
+| Keep awake during goals | yes | `caffeinate` |
+| Timers wake the PC | Task Scheduler | only while the app runs |
+
+Then pull a model in the **Models** tab (on 16 GB, `qwen3:8b`; `hermes3:8b` is the alternative). If the chosen model is
+missing the app falls back to an installed one and says so.
+
+- **Update:** Settings → Updates → *Check* / *Update and restart* (fast-forward from GitHub, reinstalls packages if needed). No manual `git pull`.
+- **Stop:** close the window; the server keeps running for timers and goals. Quit it from Settings, or end `pythonw.exe` (Windows) / `python app.py` (macOS).
+- **It edits itself:** switch `code` on in the footer and run the `improve-app` harness. Edits need your approval in manual mode, are backed up in `data/backups`, and committed to this folder's git history.
+- **Data:** everything stays in `data/` and `index/` on your computer.
+- **Languages:** English, Mandarin (Simplified/Traditional) and Cantonese: picked automatically or set in the footer.
+- **Tests:** `python tests/test_platform.py` and the other files listed in `.github/workflows/tests.yml`.
 
 ## Public release notes
 
