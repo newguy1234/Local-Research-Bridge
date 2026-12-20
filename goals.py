@@ -27,6 +27,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -945,7 +946,10 @@ class Runner:
                 recovery.begin(gdir(gid), g, phase)
                 u0, t0 = dict(getattr(self.app, "USAGE", {})), time.time()
                 try:
-                    if phase == "plan":
+                    import workflow
+                    if workflow.AVAILABLE and os.environ.get("BRIDGE_WORKFLOW", "langgraph") == "langgraph":
+                        workflow.step(self, sys.modules[__name__], gid)  # the same steps as a LangGraph graph (traced, notifies)
+                    elif phase == "plan":
                         self.plan(g)
                     elif phase == "wait":
                         self.wait(g)
@@ -2239,7 +2243,12 @@ def detail(gid, since=0):
                      re.findall(r"fold (\d+): balanced accuracy (\d?\.\d+)", _tail(jb["log"], 60000))]
             folds = folds or [{"job": jid, "fold": None, "score": None}]
             break
-    return {"progress": gt.progress(g), "metric": gt.metric_summary(g), "template_gaps": gt.missing(g.get("template") or {}),
+    try:
+        import workflow
+        wf_trace = workflow.trace(gid, 40)
+    except Exception:
+        wf_trace = []
+    return {"progress": gt.progress(g), "trace": wf_trace, "metric": gt.metric_summary(g), "template_gaps": gt.missing(g.get("template") or {}),
             "goal": g, "journal": j.read_text(encoding="utf-8") if j.exists() else "", "live": live[-120:], "node": node or g["status"], "cv_live": folds}
 
 

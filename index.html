@@ -945,6 +945,8 @@ function gDash(d) {  // live dashboard: only numbers the app measured or the cri
     h += '<h3>Task board</h3><div class="gd-kan">' + cols.map(([s, n]) => `<div class="gd-col"><h4>${n} (${tasks.filter(t=>t.status===s).length})</h4>` +
       tasks.filter(t => t.status === s).map(t => `<div class="gd-t ${t.verified?'v':''}" title="${esc((t.evidence||'') + (t.depends_on.length ? ' · needs ' + t.depends_on.join(', ') : ''))}"><b>${esc(t.id)}</b> ${esc(t.title)}<br><span class="k">${t.verified?'✔ verified':t.status==='done'?'done (critic, with evidence)':t.attempts?'attempted '+t.attempts+'x':'not tried'}${t.check?' · '+esc(t.check):''} · impact ${t.impact}</span></div>`).join('') + '</div>').join('') + '</div>';
   }
+  if ((d.trace||[]).length) h += `<details><summary><b>Workflow trace</b> <span class="k">(LangGraph: every step the engine ran, newest first)</span></summary>` +
+    d.trace.map(x => `<div class="k">${esc((x.t||'').replace('T',' '))} · <b>${esc(x.node)}</b>${x.phase?' · '+esc(x.phase):''}${x.round!=null?' · r'+x.round:''}${x.status?' · '+esc(x.status):''}${x.note?' · '+esc(x.note):''}</div>`).join('') + '</details>';
   if (it.length) h += '<h3>Iterations</h3>' + it.slice(-25).reverse().map(x => `<details class="gd-it"><summary>r${x.round} · ${esc(x.task||'-')} · ${esc(x.progress)}${(x.passed||[]).length?' · passed '+x.passed.join(','):''}${x.suspect?' · ⚠ suspect':''}${x.metric!=null?' · metric '+x.metric:''}</summary>
       <div class="k">tried: ${esc(x.attempt||'')}<br>result: ${esc(x.outcome||'')}<br>tasks: ${esc((x.tasks||[]).join('; ')||'-')}</div></details>`).join('');
   return h;
