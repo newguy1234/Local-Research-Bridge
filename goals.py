@@ -952,6 +952,10 @@ class Runner:
             g = load(g["id"])
             g.update(status=status, why=why, finished=datetime.now().isoformat(timespec="seconds"))
             save(g)
+        try:
+            store_goal_summary(g)  # goal-level learning: reused when planning similar goals
+        except Exception as e:
+            print("goal summary:", e, flush=True)
         journal(g["id"], f"## Finished: {status}\n\n{why}. Checks passing: {sum(c['status'] == 'met' for c in g['checks'])} of {len(g['checks'])}.\n\n"
                 + "\n".join(f"- [{'x' if c['status'] == 'met' else ' '}] {c['id']} {c['text']}" + (f" (evidence: `{c['evidence'][:200]}`)" if c.get("evidence") else "") for c in g["checks"]))
         self.app.unload_all()
@@ -978,6 +982,10 @@ Work in this order, and spend at most 3 steps on papers: (1) read the files the 
 outline=true first for big ones), (2) run the existing evaluation scripts once in the terminal to see today's numbers,
 (3) only then, if needed, the paper library. Do not build the solution: only write the check scripts under checks/.
 {('The user commented on the last proposal: ' + comment) if comment else ''}
+FINISHED GOALS LIKE THIS ONE (reuse what worked, avoid what failed):
+{similar_goals(g['goal'])}
+LESSONS THAT MAY APPLY (verified ones are confirmed results; hypotheses still need testing):
+{lessons_block(g.get('task_kinds'), 6, g['goal'])}
 Then propose:
 1. CHECKS: 2 to 6 checks that together prove the goal is reached. For each: a command the app will run itself in the
    project folder, in """ + ("WINDOWS POWERSHELL (no grep, wc, head, &&: use python or Select-String)" if plat.IS_WIN else "BASH on macOS/Linux") + """, with the project's Python
@@ -1252,7 +1260,7 @@ CRITIC'S OBJECTIONS FROM THE LAST ROUND (answer each: fix it, or show output pro
 {('RESULT OF THE JOB YOU WAITED FOR:' + chr(10) + job_result) if job_result else ''}
 
 LESSONS FROM PAST HACKATHONS OF THIS KIND (what worked and failed before; do not repeat a failed one):
-{lessons_block(g.get('task_kinds'), 8)}
+{lessons_block(g.get('task_kinds'), 8, g['goal'] + ' ' + ((active or {}).get('title') or ''))}
 
 {('CV RESULTS SO FAR (every measured model, newest last; never re-run a row, build on the best):' + chr(10) + (chr(10).join(f"- r{x['round']} {x['method']}: CV {x['cv']:.4f}" for x in (g.get('cv_log') or [])[-10:]) or '(none yet)')) if (g.get('model_file') or g.get('cv_log')) else ''}
 
@@ -1347,7 +1355,7 @@ THE WORKER'S CURRENT PLAYBOOK (you maintain it via playbook_edits: keep rules th
 {chr(10).join(f"{i + 1}. {x}" for i, x in enumerate(g.get('playbook') or [])) or '(empty)'}
 
 LESSONS FROM PAST HACKATHONS OF THIS KIND ({', '.join(g.get('task_kinds') or []) or 'untagged'}): what worked and what failed before, with evidence. Judge this round against them; add a lesson only when this round's evidence supports a rule that would hold in ANY hackathon of this kind:
-{lessons_block(g.get('task_kinds'), 15)}
+{lessons_block(g.get('task_kinds'), 15, g['goal'])}
 
 WORKER'S REPORT:
 {report[-budget // 4:]}
@@ -1895,13 +1903,80 @@ def load_lessons():
         return []
 
 
-def lessons_block(kinds, n):
-    """The lessons that share a task kind with this goal, most confirmed and newest first."""
+def lesson_status(x):
+    """verified = confirmed in 2+ rounds or goals, or learned from a passed check; else a hypothesis to test."""
+    return "verified" if x.get("seen", 1) >= 2 or x.get("source") == "goal-end-verified" else "hypothesis"
+
+
+def lessons_block(kinds, n, query=""):
+    """Lessons for this goal, retrieved by relevance (shared task kind, word overlap with the goal and active task,
+    confirmations), not the whole history. Each is marked verified or hypothesis."""
+    import rag
     kinds = {k.lower() for k in (kinds or [])}
-    rows = [x for x in load_lessons() if kinds & {k.lower() for k in x.get("kinds", [])}]
-    rows.sort(key=lambda x: (len(kinds & {k.lower() for k in x["kinds"]}), x.get("seen", 1), x.get("t", "")), reverse=True)
-    return "\n".join(f"- [{x['verdict']}{' x' + str(x['seen']) if x.get('seen', 1) > 1 else ''}] {x['lesson']} ({x['evidence']}; {x.get('goal', '?')})"
-                     for x in rows[:n]) or "(none yet)"
+    q = set(rag.tokens(query or ""))
+    scored = []
+    for x in load_lessons():
+        kind = len(kinds & {k.lower() for k in x.get("kinds", [])})
+        words = len(q & set(rag.tokens(x.get("lesson", "") + " " + x.get("evidence", "")))) / (len(q) ** 0.5 or 1)
+        if kind or words >= 0.6:
+            scored.append((kind * 2 + words + 0.3 * min(5, x.get("seen", 1)), x.get("t", ""), x))
+    scored.sort(key=lambda s: (s[0], s[1]), reverse=True)
+    return "\n".join(f"- [{lesson_status(x)} · {x['verdict']}{' x' + str(x['seen']) if x.get('seen', 1) > 1 else ''}] {x['lesson']} ({x['evidence']}; {x.get('goal', '?')})"
+                     for _, _, x in scored[:n]) or "(none yet)"
+
+
+SUMMARIES = HERE / "data" / "goal_summaries.jsonl"  # one line per finished goal: what worked, what failed, reusable steps
+
+
+def summarize_goal(g):
+    """Goal-level learning without an extra LLM call: built from the run's own records (iterations, tasks, errors)."""
+    it = g.get("iterations") or []
+    wins = [x for x in it if (x.get("passed") or x.get("progress") == "good") and not x.get("suspect")]
+    losses = [x for x in it if x.get("progress") == "none" or x.get("suspect")]
+    errs = {}
+    for e in (g.get("recovery") or {}).get("history", []):
+        errs[e["class"]] = errs.get(e["class"], 0) + 1
+    tasks = g.get("tasks") or []
+    m = gt.metric_summary(g)
+    return {"id": g["id"], "goal": g.get("goal", "")[:600], "kinds": g.get("task_kinds") or [], "status": g.get("status"),
+            "rounds": g.get("round"), "checks_met": sum(c.get("status") == "met" for c in g.get("checks") or []), "checks": len(g.get("checks") or []),
+            "worked": [f"r{x['round']}: {x.get('attempt', '')} -> {x.get('outcome', '')}"[:300] for x in wins][-8:],
+            "failed": [f"r{x['round']}: {x.get('attempt', '')} -> {x.get('outcome', '')}"[:300] for x in losses][-8:],
+            "error_patterns": errs, "procedure": [t["title"] for t in tasks if t.get("verified") or t["status"] == "done"][:12],
+            "blocked_tasks": [t["title"] for t in tasks if t["status"] in ("blocked", "failed")][:8],
+            "metric": {k: m.get(k) for k in ("name", "initial", "best", "target", "reached")} if m else None,
+            "t": datetime.now().isoformat(timespec="minutes")}
+
+
+def store_goal_summary(g):
+    s = summarize_goal(g)
+    SUMMARIES.parent.mkdir(parents=True, exist_ok=True)
+    with open(SUMMARIES, "a", encoding="utf-8") as f:
+        f.write(json.dumps(s, ensure_ascii=False) + "\n")
+    # verified lessons: a strategy that made a check pass is a confirmed result, not a hypothesis
+    rows = load_lessons()
+    for x in (g.get("iterations") or []):
+        if x.get("passed") and not x.get("suspect") and x.get("attempt") and re.search(r"\d", x.get("outcome", "")):
+            rows.append({"t": s["t"], "kinds": s["kinds"], "lesson": f"Worked (a check passed): {x['attempt']}"[:240], "evidence": x["outcome"][:200],
+                         "verdict": "worked", "goal": f"{g['id']} r{x['round']}", "seen": 1, "source": "goal-end-verified"})
+    with _lock:
+        LESSONS.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows), encoding="utf-8")
+    return s
+
+
+def similar_goals(text, n=3):
+    """Finished goals most like this one (word overlap), for planning: reuse what worked, avoid what failed."""
+    import rag
+    try:
+        rows = [json.loads(x) for x in SUMMARIES.read_text(encoding="utf-8").splitlines() if x.strip()]
+    except (OSError, ValueError):
+        return "(no finished goals yet)"
+    q = set(rag.tokens(text))
+    best = sorted(rows, key=lambda s: -len(q & set(rag.tokens(s["goal"] + " " + " ".join(s.get("procedure", []))))))[:n]
+    best = [s for s in best if len(q & set(rag.tokens(s["goal"]))) >= 2]
+    return "\n".join(f"- {s['goal'][:160]} ({s['status']}, {s['checks_met']}/{s['checks']} checks, {s['rounds']} rounds)\n  worked: "
+                     + ("; ".join(s["worked"][-3:]) or "-") + "\n  failed: " + ("; ".join(s["failed"][-3:]) or "-")
+                     + ("\n  steps that got done: " + "; ".join(s["procedure"][:6]) if s.get("procedure") else "") for s in best) or "(none similar)"
 
 
 def add_lessons(g, items, r, source="critic"):
