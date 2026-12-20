@@ -16,6 +16,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -688,6 +689,135 @@ def kv_mb_per_token(model):
     _KV[model] = v
     return v
 
+DOWNLOADS = {}  # model -> progress of an Ollama download started from the Models tab (kept after the page closes)
+
+
+def start_pull(model):
+    """Download a model into Ollama in the background, keeping its progress for the Models tab. Ollama resumes a
+    partly downloaded model, so starting again after a stop continues where it was."""
+    if DOWNLOADS.get(model, {}).get("active"):
+        return
+    st = DOWNLOADS[model] = {"model": model, "status": "starting", "completed": 0, "total": 0, "speed": 0.0,
+                             "started": time.time(), "ended": 0, "active": True, "done": False, "error": ""}
+
+    def run():
+        mark = (time.time(), 0)
+        try:
+            r = urllib.request.urlopen(urllib.request.Request(OLLAMA + "/api/pull", json.dumps({"model": model}).encode(),
+                                                              {"Content-Type": "application/json"}), timeout=36000)
+            for line in r:
+                e = json.loads(line or b"{}")
+                if e.get("error"):
+                    st["error"] = e["error"]
+                    break
+                st["status"] = e.get("status", st["status"])
+                if e.get("total"):  # one layer at a time; the weights are the big one
+                    if e["total"] != st["total"]:
+                        mark = (time.time(), e.get("completed", 0))
+                    st["completed"], st["total"] = e.get("completed", 0), e["total"]
+                    now = time.time()
+                    if now - mark[0] >= 2:
+                        st["speed"] = max(0.0, (st["completed"] - mark[1]) / (now - mark[0]))
+                        mark = (now, st["completed"])
+            st["done"] = not st["error"] and st["status"] == "success"
+        except Exception as ex:
+            st["error"] = f"{type(ex).__name__}: {ex}"
+        finally:
+            st["active"], st["ended"] = False, time.time()
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+# ---------------- App improvement tab: a backlog of ideas for this app, and its recent changes ----------------
+IMPROVE_FILE = HERE / "data" / "improvements.json"
+IMPROVE_STATUSES = ("idea", "planned", "in progress", "done", "declined")
+IMPROVE_SEED = [  # first start: ideas found on 2026-12-20 (sources noted; their numbers are the sources' claims)
+    ("Label claims in answers as proven, weak or unsupported", "Each factual claim in an answer gets a label and its source inline; weak ones are fixed or cut before the answer is shown.", "AI Lounge, Loops: Claim-to-evidence loop", "idea"),
+    ("Thinking on only for steps that need it", "Turn the model's thinking on for planning and critique and off for routine tool calls, instead of one switch per chat. Changes goal-run behaviour: decide before using it there.", "Capgemini, The Era of AI Yield (selective reasoning)", "idea"),
+    ("Cap repeated tool calls in a chat", "A per-tool limit within one answer, so a small model cannot repeat the same search in a loop.", "Capgemini, The Era of AI Yield (tool-call quotas)", "idea"),
+    ("Cache repeated tool results within a run", "The same library search or file read in one run returns the saved result instead of running again.", "Capgemini, The Era of AI Yield (caching)", "idea"),
+    ("Benchmark hints in the model picker", "Show public benchmark scores next to each local model so choosing one is not guesswork.", "AI Lounge, Model Benchmarks", "idea"),
+    ("Check library summaries against the paper", "A local scorer that rates whether a paper's summary stays faithful to its PDF, shown next to the summary.", "AI Lounge member repo shidbkid/faithful-eval", "idea"),
+    ("Regression tests for the agent's tool calls", "Record which tools the agent calls on fixed tasks and flag changes after an app edit.", "AI Lounge member repo hidai25/eval-view", "idea"),
+    ("Setting for Ollama's 8-bit KV cache", "OLLAMA_FLASH_ATTENTION=1 and OLLAMA_KV_CACHE_TYPE=q8_0 roughly halve context memory (about 64k in the space 32k uses now); small quality cost, not measured here.", "This app's goal context sizing (2026-12-20)", "idea"),
+    ("Goal runs size their context per round", "Grow after a round fills its context or trims history, shrink after two quiet rounds; only to sizes that fit the GPU.", "Built 2026-12-20", "done"),
+    ("Model downloads with live progress", "Downloads run on the server; the Models tab shows progress, speed and time left.", "Built 2026-12-20", "done"),
+    ("Folder pickers open in front of the window", "The app window opens the folder dialog itself.", "Built 2026-12-20", "done"),
+]
+_improve_lock = threading.Lock()
+
+
+def improve_load():
+    try:
+        return json.loads(IMPROVE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        items = [{"id": f"i{n:03d}", "title": t, "detail": d, "source": s, "status": st, "note": "",
+                  "created": datetime.now().isoformat(timespec="seconds")} for n, (t, d, s, st) in enumerate(IMPROVE_SEED, 1)]
+        improve_save(items)
+        return items
+
+
+def improve_save(items):
+    IMPROVE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    IMPROVE_FILE.write_text(json.dumps(items, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+def improve_change(body):
+    """add {title, detail, source}, update {id, status?, note?, title?, detail?} or delete id."""
+    with _improve_lock:
+        items = improve_load()
+        if body.get("add"):
+            a = body["add"]
+            if not (a.get("title") or "").strip():
+                return {"error": "write a title"}
+            items.append({"id": "i" + datetime.now().strftime("%Y%m%d%H%M%S%f")[:-3], "title": a["title"].strip()[:300],
+                          "detail": (a.get("detail") or "").strip()[:4000], "source": (a.get("source") or "you").strip()[:300],
+                          "status": "idea", "note": "", "created": datetime.now().isoformat(timespec="seconds")})
+        elif body.get("update"):
+            u = body["update"]
+            it = next((x for x in items if x["id"] == u.get("id")), None)
+            if not it:
+                return {"error": "no such idea"}
+            if "status" in u:
+                if u["status"] not in IMPROVE_STATUSES:
+                    return {"error": "unknown status"}
+                it["status"] = u["status"]
+            for k, cap in (("note", 4000), ("title", 300), ("detail", 4000)):
+                if k in u:
+                    it[k] = str(u[k])[:cap]
+            it["updated"] = datetime.now().isoformat(timespec="seconds")
+        elif body.get("delete"):
+            items = [x for x in items if x["id"] != body["delete"]]
+        improve_save(items)
+        return {"ok": True}
+
+
+def app_changes(n=15):
+    """This app's recent commits (its own git history), newest first."""
+    try:
+        r = subprocess.run(["git", "-C", str(HERE), "log", f"-{n}", "--date=short", "--format=%h\t%ad\t%s"],
+                           capture_output=True, text=True, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return [dict(zip(("hash", "date", "subject"), ln.split("\t", 2))) for ln in r.stdout.splitlines() if ln.count("\t") >= 2]
+    except Exception:
+        return []
+
+
+_MAXCTX = {}
+
+
+def model_max_ctx(model):
+    """The longest context the model was built for (Ollama's model_info), or 0 if unknown."""
+    if model not in _MAXCTX:
+        v = 0
+        try:
+            info = json.loads(urllib.request.urlopen(urllib.request.Request(OLLAMA + "/api/show", json.dumps({"model": model}).encode(),
+                                                                           {"Content-Type": "application/json"}), timeout=10).read()).get("model_info", {})
+            v = int(info.get(f"{info.get('general.architecture', '')}.context_length") or 0)
+        except Exception:
+            return 0  # Ollama unreachable: ask again next time
+        _MAXCTX[model] = v
+    return _MAXCTX[model]
+
 
 def need_mb(model, ctx, size=None):
     """GPU memory a model needs: weights + KV cache (~0.12 MB per context token for these models) + margin."""
@@ -885,16 +1015,19 @@ def fit_history(msgs, ctx, tools=(), reply=2500):
     """Keep the request inside the context. If Ollama has to cut a too-long prompt it drops the oldest messages,
     the user's question with them, and Qwen's template then fails ('no user query found in messages')."""
     budget = ctx - reply
+    if est_tokens(msgs, tools) <= budget:
+        return False  # True means history was trimmed to fit (goal runs grow their context after that)
     for keep, cut in ((4, 1500), (2, 800), (1, 400), (0, 300)):
         if est_tokens(msgs, tools) <= budget:
-            return
+            return True
         shrink_history(msgs, keep_last=keep, cut=cut)
     # still too long: cut the newest tool results too, longest first
     for i in sorted((i for i, m in enumerate(msgs) if m.get("role") == "tool"), key=lambda i: -len(msgs[i]["content"])):
         if est_tokens(msgs, tools) <= budget:
-            return
+            return True
         c = msgs[i]["content"]
         msgs[i] = dict(msgs[i], content=c[:1200] + f"\n[... cut from {len(c)} chars: the context is {ctx} tokens; read a smaller part]")
+    return True
 
 
 def shrink_history(msgs, keep_last=4, cut=1500):
@@ -1177,7 +1310,8 @@ def chat(body, emit):
             unload(model)
             gpu = True
             emit({"type": "info", "text": "the GPU became free: moving to the GPU"})
-        fit_history(msgs, ctx, tools if not finishing else [])
+        if fit_history(msgs, ctx, tools if not finishing else []) and opts.get("_goal"):
+            opts["_ctx_trimmed"] = True  # goal runs: this round outgrew its context (see goal_context)
         req = {"model": model, "messages": msgs, "stream": True, "tools": [] if finishing else tools,
                "keep_alive": os.environ.get("BRIDGE_KEEP_ALIVE", "30m"), **({"think": bool(think)} if think is not None else {}),
                "options": {"num_ctx": ctx, **({} if gpu else {"num_gpu": 0})}}
@@ -1188,6 +1322,8 @@ def chat(body, emit):
                 retries += 1
                 emit({"type": "info", "text": "the conversation outgrew the context; shortening old tool results and retrying"})
                 fit_history(msgs, ctx // 2, tools)
+                if opts.get("_goal"):
+                    opts["_ctx_trimmed"] = True
                 continue
             raise
         except (TimeoutError, OSError) as e:
@@ -1237,6 +1373,9 @@ def chat(body, emit):
             calls += m.get("tool_calls") or []
             if d.get("done"):
                 note_usage(d, ctx)
+                if opts.get("_goal") and ctx:  # goal runs: peak share of the context this round used (see goal_context)
+                    used = int(d.get("prompt_eval_count") or 0) + int(d.get("eval_count") or 0)
+                    opts["_ctx_frac"], opts["_ctx_size"] = max(opts.get("_ctx_frac", 0.0), used / ctx), ctx
                 pe, pd, ld = d.get("prompt_eval_count", 0), d.get("prompt_eval_duration", 0) / 1e9, d.get("load_duration", 0) / 1e9
                 emit({"type": "stats", "text": f"read {pe} tokens in {pd:.1f}s · wrote {d.get('eval_count', 0)} tokens at "
                       f"{d.get('eval_count', 0) / max(d.get('eval_duration', 1) / 1e9, 1e-9):.1f}/s · load {ld:.1f}s · total {d.get('total_duration', 0) / 1e9:.1f}s"})
@@ -1480,6 +1619,10 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"ok": True, "app": "Local Research Bridge", "library": str(guard.LIBRARY),
                                    "papers": sum(1 for _ in f.open(encoding="utf-8")) if f.exists() else 0})
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        if u.path == "/api/improvements":
+            return self.send(200, {"items": improve_load(), "statuses": IMPROVE_STATUSES, "changes": app_changes()})
+        if u.path == "/api/ollama/downloads":
+            return self.send(200, sorted(DOWNLOADS.values(), key=lambda d: -d["started"]))
         if u.path == "/api/warm":
             return self.send(200, {"state": WARM.get(q.get("model", ""), "")})
         if u.path == "/api/mdfiles":
@@ -1869,16 +2012,15 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 emit({"type": "error", "text": f"{type(e).__name__}: {e}"})
             return
-        if self.path == "/api/ollama/pull":
-            self.send_response(200)
-            self.send_header("Content-Type", "application/x-ndjson")
-            self.end_headers()
-            r = urllib.request.urlopen(urllib.request.Request(OLLAMA + "/api/pull", json.dumps({"model": body["model"]}).encode(),
-                                                              {"Content-Type": "application/json"}), timeout=36000)
-            for line in r:
-                self.wfile.write(line)
-                self.wfile.flush()
-            return
+        if self.path == "/api/improvements":
+            r = improve_change(body)
+            return self.send(400 if r.get("error") else 200, r)
+        if self.path == "/api/ollama/pull":  # runs in the background; the Models tab shows /api/ollama/downloads
+            m = (body.get("model") or "").strip()
+            if not m:
+                return self.send(400, {"error": "no model name"})
+            start_pull(m)
+            return self.send(200, {"ok": True, "model": m})
         if self.path == "/api/update/check":
             return self.send(200, updater.check())
         if self.path == "/api/update/apply":

@@ -36,6 +36,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import guard
+import goal_context
+import goal_panel
 import goal_recovery as recovery
 import goal_template as gt
 import platform_util as plat
@@ -823,6 +825,42 @@ class Runner:
                 raise
         return {}
 
+    # -------- the round's critique: one critic (default), or a 3-seat panel when the goal has critic_panel on
+    def critique(self, g, cprompt, cm, cctx, round_no):
+        if not g.get("critic_panel"):
+            return self.ask_json(cm, cprompt, system=role_prompt(g, "critic"), ctx_cap=CRITIC_CTX, ctx_force=cctx)
+        gid, results = g["id"], []
+        for model, role, focus in goal_panel.seat_models(g, cm, round_no):
+            LIVE[gid] = [{"type": "info", "text": f"critic panel: {role} seat ({model}), {len(results) + 1} of 3"}]
+            try:
+                v = self.ask_json(model, cprompt + ("\n\n" + focus if focus else ""), system=role_prompt(g, "critic"),
+                                  ctx_cap=CRITIC_CTX, ctx_force=cctx if model == cm else 0)
+            except Halt:
+                raise
+            except Exception as e:  # one seat failing (e.g. its model is missing) does not stop the round
+                journal(gid, f"- critic panel: the {role} seat ({model}) failed: {type(e).__name__}: {str(e)[:200]}")
+                v = {}
+            results.append((model, role, v))
+        def grouper(texts):  # which points say the same thing (the worker model is loaded; one short call)
+            lst = "\n".join(f"{i}. {t[:400]}" for i, t in enumerate(texts))
+            v = self.ask_json(g["model"], f"""Critics on a panel wrote these points about one round of work:
+
+{lst}
+
+Group the points that make the SAME point: the same problem or the same claim, in other words. Points about different
+problems stay in different groups, even when they are on the same topic.
+Return JSON: {{"groups": [[indices of points that say the same thing], ...]}} with every index from 0 to {len(texts) - 1} exactly once.""",
+                              max_tokens=400)
+            return v.get("groups")
+
+        LIVE[gid] = [{"type": "info", "text": "critic panel: merging the three verdicts"}]
+        c = goal_panel.merge(results, grouper)
+        if c.get("panel"):
+            journal(gid, f"- critic panel (round {round_no}): " + "; ".join(
+                f"{p['role']} ({p['model']}): progress {p['progress']}, integrity {p['integrity']}, {p['objections']} objections"
+                for p in c["panel"]) + f"; {c.get('agreed', 0)} points agreed by 2+ seats")
+        return c
+
     # -------- one agent chat (planner / worker) with the goal's tools
     def agent(self, g, prompt, max_minutes, max_steps, ev_log, model=None, cmd_cap_s=900):
         gid = g["id"]
@@ -864,11 +902,28 @@ class Runner:
             need = {"reads": 1, "kg": 0}
         if need and PHASE.get(gid) != "plan":
             LITGATE[gid] = opts["lit_gate"] = {"reads": 0, "kg": 0, "need_r": need["reads"], "need_k": need["kg"]}  # a blocking command may not eat the round: long runs go to start_job
+        # Context sized per round from the last round's measured use (goal_context): grow when it filled up or trimmed
+        # history, shrink after quiet rounds; only to a size that fits the GPU. Error recovery's smaller size wins.
+        ctx_file, mdl = gdir(gid) / "ctx.json", model or g["model"]
+        if "ctx" not in opts:
+            plan = goal_context.load(ctx_file).get(mdl, {})
+            room = self.app.gpu_room(mdl)
+            c = goal_context.choose(plan.get("ctx"), lambda n: self.app.need_mb(mdl, n) <= room, self.app.model_max_ctx(mdl))
+            if c:
+                opts["ctx"] = c
+                emit({"type": "info", "text": f"context {c} for this round ({plan.get('why', 'planned')})"})
         try:
-            out = self.app.chat({"model": model or g["model"], "chat_id": f"goal-{gid}", "messages": [{"role": "user", "content": prompt}], "options": opts}, emit)
+            out = self.app.chat({"model": mdl, "chat_id": f"goal-{gid}", "messages": [{"role": "user", "content": prompt}], "options": opts}, emit)
         finally:  # nothing the round started in its terminal or Python session outlives it (long runs belong in start_job)
             for kind in ("terminal", "python"):
                 workbench.restart(f"goal-{gid}", kind)
+        if opts.get("_ctx_size"):
+            plans = goal_context.load(ctx_file)
+            used = opts.get("model") or mdl
+            plans[used] = goal_context.after_round(plans.get(used), opts["_ctx_size"], opts.get("_ctx_frac", 0.0), opts.get("_ctx_trimmed"))
+            goal_context.save(ctx_file, plans)
+            if plans[used]["ctx"] != opts["_ctx_size"]:
+                journal(gid, f"- context: {opts['_ctx_size']} → {plans[used]['ctx']} next round ({plans[used]['why']})")
         return out or "".join(e["text"] for e in LIVE.get(gid, []) if e["type"] == "token")
 
     # -------- the loop
@@ -1394,7 +1449,7 @@ Rules:
         cm = critic_for(g)
         cctx = int(g.get("stuck_critic_ctx") or 0) if cm != g["critic_model"] else 0
         budget = max(9000, min(90000, int((cctx or min(CRITIC_CTX, self.app.max_fit_ctx(cm))) * 2.2) - 20000))  # chars of the round the critic sees
-        c = self.ask_json(cm, f"""You are the CRITIC in a debate with the worker about a long project. Be skeptical and specific.
+        cprompt = f"""You are the CRITIC in a debate with the worker about a long project. Be skeptical and specific.
 
 GOAL: {g['goal']}
 BEST 5-FOLD CV SO FAR (kept by the app): {(f"{g['best']['cv']:.4f} ({g['best'].get('job')})") if g.get('best') else "none yet"}. {ladder_line(g)} Compare a new CV ONLY with
@@ -1447,7 +1502,8 @@ Return JSON:
  "drop_tasks": ["T5 only if it is no longer useful"],
  "metric": {{"value": "the goal metric's number this round, only if an output above shows it, else null", "quote": "the exact output text containing it"}},
  "goal_change": {{"objective": "only if the goal should change SLIGHTLY (clearer, or proven impossible as written), else empty", "add_criteria": [], "metric_target": null, "why": "evidence; the user must approve"}},
- "next": "the single most useful next step"}}""", system=role_prompt(g, "critic"), ctx_cap=CRITIC_CTX, ctx_force=cctx)
+ "next": "the single most useful next step"}}"""
+        c = self.critique(g, cprompt, cm, cctx, r)
         suspect = c.get("integrity") == "suspect" or bool(restored)
         PHASE[gid] = "judge"
         passed, failed, _ = ([], [], {}) if suspect else self.judge(g, results)
@@ -2141,7 +2197,7 @@ def efficiency(ev):
 
 LITGATE = {}  # per goal: paper reads and knowledge-tree adds in the current round (literature review gate)
 
-SETTABLE = {"ladder": dict, "directives": lambda v: [str(x)[:2000] for x in v][-2:], "cv_log": lambda v: [x for x in v if isinstance(x, dict) and "cv" in x][-200:], "stuck_critic": str, "stuck_critic_ctx": int, "task_kinds": lambda v: [s.strip().lower() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()][:8], "env": str, "score_log": lambda v: [x for x in v if isinstance(x, dict)][-200:], "playbook_pinned": list, "offline": bool, "continuous": bool, "app_suggestions": lambda v: [str(x)[:300] for x in v][:20], "suggestion_log": lambda v: [x for x in v if isinstance(x, dict)][-60:], "lit_block": bool, "pre_check": str, "smoke_cmd": str, "model_file": str, "playbook": lambda v: [" ".join(str(x).split())[:200] for x in (v if isinstance(v, list) else str(v).splitlines()) if str(x).strip()][:15], "kg_roots": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()], "model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
+SETTABLE = {"ladder": dict, "directives": lambda v: [str(x)[:2000] for x in v][-2:], "cv_log": lambda v: [x for x in v if isinstance(x, dict) and "cv" in x][-200:], "stuck_critic": str, "stuck_critic_ctx": int, "critic_panel": bool, "panel_models": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()][:6], "task_kinds": lambda v: [s.strip().lower() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()][:8], "env": str, "score_log": lambda v: [x for x in v if isinstance(x, dict)][-200:], "playbook_pinned": list, "offline": bool, "continuous": bool, "app_suggestions": lambda v: [str(x)[:300] for x in v][:20], "suggestion_log": lambda v: [x for x in v if isinstance(x, dict)][-60:], "lit_block": bool, "pre_check": str, "smoke_cmd": str, "model_file": str, "playbook": lambda v: [" ".join(str(x).split())[:200] for x in (v if isinstance(v, list) else str(v).splitlines()) if str(x).strip()][:15], "kg_roots": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()], "model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
 
 
 def edit_goal(gid, goal=None, checks=None, protect=None, env=None, settings=None):
@@ -2150,6 +2206,8 @@ def edit_goal(gid, goal=None, checks=None, protect=None, env=None, settings=None
         g = load(gid)
         for k, v in (settings or {}).items():
             if k in SETTABLE and v is not None and v != g.get(k):
+                if not SETTABLE[k](v) and not g.get(k):  # e.g. an unticked panel box on a goal that never had one
+                    continue
                 if k == "project" and not guard.project_folder(v):
                     raise ValueError(f"unknown project {v}")
                 journal(gid, f"- **you changed {k}:** {g.get(k)!r} -> {SETTABLE[k](v)!r}")

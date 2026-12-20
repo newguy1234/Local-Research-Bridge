@@ -28,7 +28,7 @@ jobs:
         shell: bash
         run: |
           fail=0
-          for t in tests/test_platform.py tests/test_goal_recovery.py tests/test_goal_template.py tests/test_goal_learning.py \
+          for t in tests/test_platform.py tests/test_goal_recovery.py tests/test_goal_template.py tests/test_goal_learning.py tests/test_goal_context.py tests/test_goal_panel.py \
                    tests/test_workflow.py tests/test_runner_workflow.py tests/test_study.py tests/test_memory_profile.py \
                    tests/test_kg_outline.py tests/test_bridge_fixes.py tests/test_speed_queue.py _selftest.py; do
             echo "::group::$t"

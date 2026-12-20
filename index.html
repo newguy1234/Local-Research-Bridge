@@ -99,6 +99,9 @@
   button.b:hover { border-color:var(--accent); }
   .row { display:flex; gap:8px; align-items:center; margin:8px 0; flex-wrap:wrap; }
   .card { border:1px solid var(--line); border-radius:8px; padding:8px 12px; margin:8px 0; }
+  .dlbar { height:8px; background:var(--line); border-radius:4px; overflow:hidden; margin:6px 0 2px; }
+  .dlbar > div { height:100%; background:var(--accent); transition:width .8s; }
+  .dlbar.ok > div { background:var(--ok); } .dlbar.bad > div { background:var(--err); }
   .card .ti { color:var(--ink); } .card .su { color:var(--dim); font-size:12px; margin-top:3px; }
   .tag { color:var(--accent); font-size:12px; }
   h3 { color:var(--accent); font-weight:normal; margin:18px 0 6px; font-size:13.5px; }
@@ -182,7 +185,7 @@
 <header>
   <span class="brand">✻ Local Research Bridge</span>
   <nav id="tabs">
-    <button data-v="chatView" class="on">Chat</button><button data-v="libView">Library</button><button data-v="atlasView">Paper Atlas</button><button data-v="agentView">Skills &amp; Harnesses</button><button data-v="kgView">Knowledge</button><button data-v="goalView">Goals</button><button data-v="taskView">Timers</button><button data-v="ctxView">Context &amp; Memory</button><button data-v="modelView">Models</button><button data-v="setView">Settings</button>
+    <button data-v="chatView" class="on">Chat</button><button data-v="libView">Library</button><button data-v="atlasView">Paper Atlas</button><button data-v="agentView">Skills &amp; Harnesses</button><button data-v="kgView">Knowledge</button><button data-v="goalView">Goals</button><button data-v="taskView">Timers</button><button data-v="ctxView">Context &amp; Memory</button><button data-v="modelView">Models<span id="dlBadge" class="k"></span></button><button data-v="impView">Improve</button><button data-v="setView">Settings</button>
   </nav>
   <span class="right" id="hdr"></span>
   <button id="panelToggle" title="Toggle side panel (project files, apps, browser, tasks)" onclick="togglePanel()">☰</button>
@@ -278,6 +281,8 @@
 </div></section>
 
 <section id="modelView" class="view"><div class="wrap">
+  <h3>Downloads</h3>
+  <div id="dlList"><div class="k">None yet.</div></div>
   <div id="mOut"></div>
   <h3>Get a model</h3>
   <div class="row"><input id="pullName" type="text" placeholder="e.g. qwen3:8b" style="width:260px"><button class="b" onclick="pull()">Download into Ollama</button><span id="pullMsg" class="k"></span></div>
@@ -286,6 +291,18 @@
   <div class="row"><button class="b" onclick="$('pullName').value='hermes3:8b'">hermes3:8b</button><span class="k">4.7 GB · Nous Hermes 3 (Llama 3.1): follows instructions and roles closely, good tool calls; weaker at Chinese, no thinking mode</span></div>
   <div class="row"><button class="b" onclick="$('pullName').value='qwen3:4b'">qwen3:4b</button><span class="k">2.6 GB · fast, for quick questions or as the critic / watcher model</span></div>
   <div class="row"><button class="b" onclick="post('/api/unload').then(status)">Unload all models (free the GPU)</button></div>
+</div></section>
+
+<section id="impView" class="view"><div class="wrap">
+  <h3>App improvements</h3>
+  <div class="k">Ideas for changing this app, with where each came from. <b>Build it</b> starts the improve-app harness in Chat on that idea:
+    it reads the app's code, edits it (switch "code" on in the footer; in manual mode you approve every edit), checks it compiles,
+    commits to this folder's git history and restarts the app. Those commits stay on this computer until you push them.</div>
+  <div class="row"><input id="impT" type="text" placeholder="new idea: what should change" style="flex:1"></div>
+  <div class="row"><textarea id="impD" rows="2" placeholder="details (optional)" style="flex:1"></textarea><button class="b" onclick="impAdd()">Add idea</button></div>
+  <div id="impList"></div>
+  <h3>Recent app changes</h3>
+  <div id="impChanges"></div>
 </div></section>
 
 <section id="setView" class="view"><div class="wrap">
@@ -353,7 +370,7 @@ let history = [], busy = false, models = [];
 const save = () => { localStorage.lrb = JSON.stringify(S); foot(); };
 function foot() { const fm = $('fModel'); if (models.length) fm.innerHTML = models.map(m => `<option ${m===S.model?'selected':''}>${esc(m)}</option>`).join(''); else fm.innerHTML = `<option>${esc(S.model)}</option>`; $('fDev').value=S.device; $('fCtx').value=S.ctx; $('fThink').textContent=S.think?'on':'off'; $('fTools').textContent=S.tools?'on':'off'; $('fClaude').textContent=S.claude?'on':'off'; $('fLevel').value=S.level; $('fLang').value=S.lang||'auto'; $('fMode').value=S.approval; $('fCode').textContent=S.code?'on':'off'; $('fBrowser').textContent=S.browser?'on':'off'; $('fSkills').textContent=S.skills.length?'skills: '+S.skills.join(', '):''; }
 async function post(url, body={}) { const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)}); return r.json(); }
-document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { document.querySelectorAll('#tabs button,.view').forEach(x => x.classList.remove('on')); b.classList.add('on'); $(b.dataset.v).classList.add('on'); if (b.dataset.v==='libView' && !$('libOut').dataset.done) lib(); if (b.dataset.v==='atlasView') cols(); ({agentView:agents, kgView:() => kgMode(), taskView:tLoad, ctxView:() => { ctxLoad(); pLoad(); }, goalView:gLoad})[b.dataset.v]?.(); });
+document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { document.querySelectorAll('#tabs button,.view').forEach(x => x.classList.remove('on')); b.classList.add('on'); $(b.dataset.v).classList.add('on'); if (b.dataset.v==='libView' && !$('libOut').dataset.done) lib(); if (b.dataset.v==='atlasView') cols(); ({agentView:agents, kgView:() => kgMode(), taskView:tLoad, ctxView:() => { ctxLoad(); pLoad(); }, goalView:gLoad, impView:impLoad})[b.dataset.v]?.(); });
 function say(html, cls='a') { const d = document.createElement('div'); d.className = cls; d.innerHTML = html; logw.appendChild(d); log.scrollTop = log.scrollHeight; return d; }
 
 function updShow(r) {
@@ -668,12 +685,47 @@ async function atAsk(cid) { const question = $('atAskQ').value.trim(); if (!ques
 async function cols() { const cs = await (await fetch('/api/atlas/collections')).json();
   $('atCols').innerHTML = cs.map(c => `<div class="card"><span class="ti">${esc(c.query || c.name || c.id)}</span> <span class="k">${esc(c.created_at||'')} · ${c.count ?? c.paper_count ?? ''}</span> <button class="b" style="float:right" onclick="openCol('${c.id}')">Open</button></div>`).join('') || '<div class="k">None yet.</div>'; }
 async function openCol(id) { const r = await (await fetch('/api/atlas/collection?id=' + id)).json(); showPapers(id, r.papers); window.scrollTo(0,0); }
-async function pull() { const m = $('pullName').value.trim(); if (!m) return; $('pullMsg').textContent = 'starting…';
-  const res = await fetch('/api/ollama/pull', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({model:m})});
-  const reader = res.body.getReader(), dec = new TextDecoder(); let buf='';
-  while (true) { const {value, done} = await reader.read(); if (done) break; buf += dec.decode(value, {stream:true}); const ls = buf.split('\n'); buf = ls.pop();
-    for (const l of ls) { if (!l.trim()) continue; const e = JSON.parse(l); $('pullMsg').textContent = e.error || (e.total ? `${e.status} ${(100*e.completed/e.total||0).toFixed(0)}%` : e.status); } }
-  status(); }
+async function pull() { const m = $('pullName').value.trim(); if (!m) return; $('pullMsg').textContent = '';
+  const r = await post('/api/ollama/pull', {model:m}); if (r.error) { $('pullMsg').textContent = r.error; return; } $('pullName').value = ''; dlShow(); }
+// Downloads run on the server, so their progress survives leaving this tab or reloading the window.
+const fmtGB = b => (b / 1e9).toFixed(1) + ' GB';
+const fmtT = s => { s = Math.round(s); return s >= 3600 ? `${Math.floor(s/3600)} h ${Math.floor(s%3600/60)} min` : s >= 60 ? `${Math.floor(s/60)} min ${s%60} s` : `${s} s`; };
+let _dlTimer = null, _dlActive = false;
+async function dlShow() { let ds = [];
+  try { ds = await (await fetch('/api/ollama/downloads')).json(); } catch (e) {}
+  $('dlList').innerHTML = ds.map(d => { const p = d.done ? 100 : d.total ? 100 * d.completed / d.total : 0, left = d.speed > 0 ? (d.total - d.completed) / d.speed : 0;
+    const info = d.error ? `<span class="err">${esc(d.error)}</span>` : d.done ? 'installed' : d.active
+      ? esc(d.status) + (d.total ? ` · ${fmtGB(d.completed)} of ${fmtGB(d.total)}` : '') + (d.speed > 0 ? ` · ${(d.speed / 1e6).toFixed(1)} MB/s · about ${fmtT(left)} left` : '')
+      : 'stopped: ' + esc(d.status);
+    return `<div class="card"><span class="ti">${esc(d.model)}</span> <span class="k">${info}</span>
+      <div class="dlbar ${d.done ? 'ok' : d.error ? 'bad' : ''}"><div style="width:${p.toFixed(1)}%"></div></div><span class="k">${p.toFixed(1)}%</span>
+      ${!d.active && !d.done ? ` <button class="b" style="padding:1px 8px;font-size:11px" onclick='post("/api/ollama/pull",{model:${JSON.stringify(d.model)}}).then(dlShow)'>resume</button>` : ''}</div>`; }).join('') || '<div class="k">None yet.</div>';
+  const act = ds.filter(d => d.active);
+  $('dlBadge').textContent = act.length ? ` ↓${act[0].total ? Math.floor(100 * act[0].completed / act[0].total) : 0}%` : '';
+  if (_dlActive && !act.length) status();  // a download just finished: refresh the model lists
+  _dlActive = act.length > 0; clearTimeout(_dlTimer); _dlTimer = setTimeout(dlShow, act.length ? 1000 : 15000); }
+dlShow();
+// ===== App improvement tab =====
+let IMP = {items: [], statuses: [], changes: []};
+async function impLoad() { IMP = await (await fetch('/api/improvements')).json(); impShow(); }
+function impShow() {
+  $('impList').innerHTML = IMP.statuses.map(st => [st, IMP.items.filter(i => i.status === st)]).filter(([, xs]) => xs.length).map(([st, xs]) =>
+    `<h4>${esc(st)} <span class="k">${xs.length}</span></h4>` + xs.map(i => `<div class="card"><span class="ti">${esc(i.title)}</span> <span class="k">· ${esc(i.source)}</span>
+      ${i.detail ? `<div class="su">${esc(i.detail)}</div>` : ''}${i.note ? `<div class="su">note: ${esc(i.note)}</div>` : ''}
+      <div class="row"><select class="fs" onchange="impSet('${i.id}', {status:this.value})">${IMP.statuses.map(o => `<option ${o === i.status ? 'selected' : ''}>${o}</option>`).join('')}</select>
+      ${['done', 'declined'].includes(i.status) ? '' : `<button class="b" onclick="impBuild('${i.id}')">Build it</button>`}
+      <button class="b" onclick="impNote('${i.id}')">Note</button><button class="b" onclick="impDel('${i.id}')">Delete</button></div></div>`).join('')).join('') || '<div class="k">No ideas yet.</div>';
+  $('impChanges').innerHTML = IMP.changes.map(c => `<div class="row"><span class="k" style="width:170px">${esc(c.date)} · ${esc(c.hash)}</span><span style="flex:1">${esc(c.subject)}</span></div>`).join('') || '<div class="k">No history found.</div>'; }
+async function impSet(id, ch) { const r = await post('/api/improvements', {update: {id, ...ch}}); if (r.error) alert(r.error); impLoad(); }
+async function impAdd() { const t = $('impT').value.trim(); if (!t) return;
+  const r = await post('/api/improvements', {add: {title: t, detail: $('impD').value, source: 'you'}}); if (r.error) { alert(r.error); return; }
+  $('impT').value = ''; $('impD').value = ''; impLoad(); }
+function impNote(id) { const i = IMP.items.find(x => x.id === id); const n = prompt('Note for this idea', i.note || ''); if (n !== null) impSet(id, {note: n}); }
+async function impDel(id) { if (!confirm('Delete this idea?')) return; await post('/api/improvements', {delete: id}); impLoad(); }
+async function impBuild(id) { const i = IMP.items.find(x => x.id === id);
+  if (!S.code) { alert('Switch "code" on in the footer first: the improve-app harness edits the app\'s own files.'); return; }
+  await impSet(id, {status: 'in progress'});
+  document.querySelector('#tabs button').click(); say('harness improve-app', 'meta'); send(i.title + (i.detail ? '\n\n' + i.detail : ''), 'improve-app'); }
 function approveCard(ev) { const d = say(`<b style="color:var(--accent)">Approve ${esc(ev.kind)}?</b><pre>${esc(ev.text)}</pre><button class="b">Yes</button> <button class="b">No</button>`, 'ap');
   const [y, n] = d.querySelectorAll('button'); const go = ok => { post('/api/approve', {id:ev.id, ok}); d.querySelectorAll('button').forEach(b => b.remove()); d.insertAdjacentHTML('beforeend', ok ? '<span class="k">approved</span>' : '<span class="k">declined</span>'); };
   y.onclick = () => go(true); n.onclick = () => go(false); }
@@ -1071,7 +1123,7 @@ async function gOpen(id) {
   gData = d;
   gEditing = g.status === 'awaiting_approval' ? id : null;
   const active = ['planning','running','waiting_job','queued'].includes(g.status);
-  let h = `<h3>${esc(g.status)} · round ${g.round} · worker ${esc(g.model)} · critic ${esc(g.critic_model)} · overseer ${esc(g.overseer_model||'rules only')}${g.deadline?' · until '+esc(g.deadline.replace('T',' ')):' · no time limit'}</h3>
+  let h = `<h3>${esc(g.status)} · round ${g.round} · worker ${esc(g.model)} · critic ${esc(g.critic_model)}${g.critic_panel ? ' + panel (methods, devil\'s advocate' + ((g.panel_models||[]).length ? ': ' + esc(g.panel_models.join(', ')) : '') + ')' : ''} · overseer ${esc(g.overseer_model||'rules only')}${g.deadline?' · until '+esc(g.deadline.replace('T',' ')):' · no time limit'}</h3>
     <div class="k" style="margin-bottom:4px">${esc(g.goal)}</div>` + gDash(d) + gGraph(d.node) + gScores(g, d.cv_live) + gRounds(g.history) + gTree(g) + gEff(g) +
     `<div class="row">${active?`<button class="b" onclick="gCtl('pause')">Pause</button> <button class="b" onclick="gCtl('stop')">Stop</button>`:`<button class="b" onclick="gCtl('resume')">Resume</button>`}
      <input id="gSay" type="text" placeholder="instruction for the worker (read at its next step)" style="flex:1"><button class="b" onclick="gSay()">Send</button>
@@ -1109,6 +1161,8 @@ function gEditOpen() {
     <div class="gedit"><textarea id="geGoal" rows="6">${esc(g.goal)}</textarea></div>
     <div class="row">project <select id="geProj">${(gProjects||[]).map(p => `<option ${p===g.project?'selected':''}>${esc(p)}</option>`).join('')}</select>
       worker <select id="geModel">${opts(g.model)}</select> critic <select id="geCritic">${opts(g.critic_model)}</select></div>
+    <div class="row"><label title="3 critics per round: your critic, a methods auditor on the worker model, and a devil's advocate on a rotating model. Gaming flagged by any seat still voids the round; 'the check is wrong' needs 2 seats. About 3x the critic time per round."><input id="gePanel" type="checkbox" ${g.critic_panel ? 'checked' : ''}> critic panel (3 seats)</label>
+      rotating seat models <input id="gePanelModels" type="text" value="${esc((g.panel_models||[]).join(', '))}" placeholder="other families, comma-separated, e.g. ${esc(gModels.filter(m => m !== g.model).slice(0, 2).join(', '))}" style="flex:1"></div>
     <div class="row">round minutes <input id="geMin" type="number" value="${g.round_minutes}" style="width:70px"> time limit (h, 0 = none) <input id="geHours" type="number" value="${g.hours||0}" style="width:70px">
       <label><input id="geAuto" type="checkbox" ${g.auto === false ? '' : 'checked'}> auto mode (never wait for me)</label></div>
     <div class="row">Python environment <input id="geEnv" type="text" value="${esc(g.env||'')}" placeholder="(automatic)" style="flex:1"></div>
@@ -1121,7 +1175,8 @@ async function gEditSave() {
   const checks = [...document.querySelectorAll('#gChecks [data-ck]')].map(r => { const [a,b,c] = r.querySelectorAll('input'); return {text:a.value, verify:b.value, pass_if:c.value}; }).filter(c => c.text && c.verify);
   const r = await post('/api/goals/edit', {id: gCur, goal: $('geGoal').value, checks, protect: $('gProt').value.split('\n').map(x => x.trim()).filter(Boolean),
     env: $('geEnv').value.trim(), settings: {project: $('geProj').value, model: $('geModel').value, critic_model: $('geCritic').value,
-    round_minutes: +$('geMin').value, hours: +$('geHours').value, auto: $('geAuto').checked}});
+    round_minutes: +$('geMin').value, hours: +$('geHours').value, auto: $('geAuto').checked,
+    critic_panel: $('gePanel').checked, panel_models: $('gePanelModels').value.split(',').map(x => x.trim()).filter(Boolean)}});
   if (!r.ok) return alert(r.error);
   gEditing = null; gOpen(gCur);
 }
