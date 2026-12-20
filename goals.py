@@ -579,6 +579,9 @@ def run_tool(name, a, opts, needs_ok=None):
                                guard.project_folder(g["project"]))
         if bad:  # every refusal comes BEFORE the process starts
             return bad
+        if re.search(r"goal_system\.py\b[^;|&]*--final", cmd):  # held-out runs are the app's job, after every model change
+            return ("Refused: the app runs `--final` itself (the pre-check) whenever the model changes, and the held-out score is in "
+                    "the check output. Choose with the 5-fold CV: start_job without --final.")
         busy = [k for k in live_jobs(gid)]
         if busy:  # one GPU job at a time
             return f"Refused: job {busy[0]} is still running. Call wait_job on it first; two jobs at once fight over the GPU."
