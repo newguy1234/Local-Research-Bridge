@@ -37,6 +37,7 @@ import workbench
 import goals
 from mcp_client import MCPHub
 import platform_util as plat
+import updater
 from urllib.parse import parse_qs, urlparse
 
 HERE = Path(__file__).resolve().parent
@@ -1358,6 +1359,11 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"text": NOTES.read_text(encoding="utf-8") if NOTES.exists() else ""})
         if u.path == "/api/browser/sites":
             return self.send(200, browser.allowed_sites())
+        if u.path == "/api/update/status":  # cached for 6 h, so opening the app checks at most a few times a day
+            try:
+                return self.send(200, updater.check(max_age_s=6 * 3600))
+            except Exception as e:
+                return self.send(200, {"ok": False, "error": str(e)})
         if u.path == "/api/skills":
             st = skillmod.stats()
             return self.send(200, [dict({k: v[k] for k in ("name", "description", "source", "body")}, **st.get(v["name"], {"uses": 0}))
@@ -1660,6 +1666,13 @@ class H(BaseHTTPRequestHandler):
                 self.wfile.write(line)
                 self.wfile.flush()
             return
+        if self.path == "/api/update/check":
+            return self.send(200, updater.check())
+        if self.path == "/api/update/apply":
+            r = updater.apply()
+            if r.get("applied"):
+                threading.Timer(1.0, _restart_now).start()
+            return self.send(200, r)
         if self.path == "/api/unload":
             for m in get("/api/ps")["models"]:
                 urllib.request.urlopen(urllib.request.Request(OLLAMA + "/api/generate", json.dumps(

@@ -272,6 +272,9 @@
 </div></section>
 
 <section id="setView" class="view"><div class="wrap">
+  <h3>Updates</h3>
+  <div class="row"><button class="b" onclick="updCheck()">Check for updates</button><button class="b" id="updApply" style="display:none" onclick="updApply()">Install update and restart</button><span id="updMsg" class="k"></span></div>
+  <div id="updLog" class="k"></div>
   <h3>Search index</h3><div id="sIndex" class="k"></div>
   <div class="row"><button class="b" onclick="post('/api/reindex',{pdfs:true}).then(status)">Read the library's PDFs into the index (slow, once)</button></div>
   <h3>Projects <span class="k">(the agent writes only inside the chosen project's folder)</span></h3><div id="sProj"></div>
@@ -336,6 +339,16 @@ async function post(url, body={}) { const r = await fetch(url, {method:'POST', h
 document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { document.querySelectorAll('#tabs button,.view').forEach(x => x.classList.remove('on')); b.classList.add('on'); $(b.dataset.v).classList.add('on'); if (b.dataset.v==='libView' && !$('libOut').dataset.done) lib(); if (b.dataset.v==='atlasView') cols(); ({agentView:agents, kgView:kgLoad, taskView:tLoad, ctxView:ctxLoad, goalView:gLoad})[b.dataset.v]?.(); });
 function say(html, cls='a') { const d = document.createElement('div'); d.className = cls; d.innerHTML = html; logw.appendChild(d); log.scrollTop = log.scrollHeight; return d; }
 
+function updShow(r) {
+  if (!r.ok) { $('updMsg').textContent = r.error || 'could not check'; $('updApply').style.display = 'none'; return r; }
+  $('updMsg').textContent = r.message || (r.behind ? `${r.behind} new update${r.behind>1?'s':''} on ${r.upstream}` : `Up to date (${r.branch})`) + (r.ahead ? ` · ${r.ahead} local commits` : '');
+  $('updApply').style.display = r.behind && !r.applied ? '' : 'none';
+  $('updLog').innerHTML = (r.commits || []).map(c => `<div>• ${esc(c)}</div>`).join('');
+  const dot = $('updDot'); if (dot) dot.style.display = r.behind ? '' : 'none';
+  return r; }
+async function updCheck() { $('updMsg').textContent = 'checking…'; updShow(await post('/api/update/check', {})); }
+async function updApply() { $('updMsg').textContent = 'installing…'; const r = updShow(await post('/api/update/apply', {})); if (r.applied) setTimeout(() => location.reload(), 6000); }
+setTimeout(() => fetch('/api/update/status').then(r => r.json()).then(r => { updShow(r); if (r.behind) say(`An update is available (${r.behind} new commit${r.behind>1?'s':''}). Settings → Updates installs it.`, 'meta'); }).catch(() => {}), 4000);
 async function status() {
   let s; try { s = await (await fetch('/api/status')).json(); } catch (e) { $('hdr').textContent = 'app restarting…'; setTimeout(status, 5000); return; }
   models = s.models.map(m => m.name); if (models.length && !models.includes(S.model)) { S.model = models[0]; localStorage.lrb = JSON.stringify(S); } foot();
