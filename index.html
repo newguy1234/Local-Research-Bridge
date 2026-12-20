@@ -746,17 +746,19 @@ async function memLoad() { const ms = await (await fetch('/api/memory')).json();
   $('mList').innerHTML = ms.map(m => `<div class="card"><span class="tag">${esc(m.type)}</span> <span class="k">${esc(m.created)} · ${esc(m.source)}</span> <span class="tg" onclick="memEdit('${m.id}')">edit</span> <span class="tg" onclick="post('/api/memory',{delete:'${m.id}'}).then(memLoad)">delete</span><div class="su">${esc(m.text)}</div></div>`).join('') || '<div class="k">Nothing yet.</div>'; }
 function memEdit(id) { $('mNew').value = ''; $('mNew').placeholder = 'type the new text, then Add (replaces ' + id + ')'; $('mNew').dataset.edit = id; $('mNew').focus(); }
 function memAdd() { const t = $('mNew').value.trim(); const ed = $('mNew').dataset.edit; delete $('mNew').dataset.edit; if (t) post('/api/memory', ed ? {edit:ed, text:t} : {text:t, type:$('mType').value}).then(() => { $('mNew').value=''; memLoad(); }); }
-async function pickFolder() { const r = await post('/api/pick_folder'); if (r.path) { const a = await post('/api/folder', {add:r.path}); if (a.error) alert(a.error); status(); } }
+// The app window opens the folder dialog itself (in front of it); in a plain browser the server opens one.
+async function pickDir() { try { if (window.pywebview && pywebview.api && pywebview.api.pick_folder) return {path: (await pywebview.api.pick_folder()) || ""}; } catch (e) {} return post("/api/pick_folder"); }
+async function pickFolder() { const r = await pickDir(); if (r.path) { const a = await post('/api/folder', {add:r.path}); if (a.error) alert(a.error); status(); } }
 async function brSave() { await post('/api/browser/sites', {allow_all:$('brAll').checked, sites:$('brSites').value.split(',').map(x=>x.trim()).filter(Boolean)}); $('brMsg').textContent='saved'; }
 fetch('/api/browser/sites').then(r=>r.json()).then(c => { $('brAll').checked = c.allow_all; $('brSites').value = c.sites.join(', '); });
 async function projLoad() { const ps = await (await fetch('/api/projects')).json();
   $('fProj').innerHTML = '<option value="">none</option>' + Object.keys(ps).map(n => `<option ${n===S.project?'selected':''}>${esc(n)}</option>`).join('') + '<option value="__add">+ add folder…</option>';
   $('sProj').innerHTML = Object.entries(ps).map(([n,p]) => `<div class="row"><b style="width:200px">${esc(n)}</b><span style="flex:1" class="k">${esc(p.folder)}</span><button class="b" onclick='post("/api/projects",{remove:${JSON.stringify(n)}}).then(projLoad)'>remove</button></div>`).join('') || '<div class="k">None yet.</div>'; }
 async function libLoad() { const l = await (await fetch('/api/library')).json(); $('libPath').value = l.path; $('libInfo').textContent = `${l.papers} papers, ${l.pdfs} PDFs · the agent can always read and add to this library (default ${l.default})`; }
-async function libPick() { const r = await post('/api/pick_folder'); if (r.path) $('libPath').value = r.path; }
+async function libPick() { const r = await pickDir(); if (r.path) $('libPath').value = r.path; }
 async function libSave(dflt) { const r = await post('/api/library', {path: dflt ? '' : $('libPath').value.trim()}); if (r.error) say('library not changed: ' + r.error, 'err'); else say('paper library: ' + r.path, 'meta'); libLoad(); }
 libLoad();
-async function pickProj() { const r = await post('/api/pick_folder'); if (r.path) $('pFolder').value = r.path; }
+async function pickProj() { const r = await pickDir(); if (r.path) $('pFolder').value = r.path; }
 async function projAdd(folder, name) {
   folder = (folder || '').trim(); if (!folder) { say('project: choose a folder first', 'err'); return null; }
   name = (name || '').trim() || folder.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
@@ -766,7 +768,7 @@ async function projAdd(folder, name) {
 }
 async function addProj() { if (await projAdd($('pFolder').value, $('pName').value)) { $('pName').value = ''; $('pFolder').value = ''; } }
 $('fProj').onchange = async e => {
-  if (e.target.value === '__add') { const r = await post('/api/pick_folder'); if (r.path) await projAdd(r.path); else projLoad(); q.focus(); return; }
+  if (e.target.value === '__add') { const r = await pickDir(); if (r.path) await projAdd(r.path); else projLoad(); q.focus(); return; }
   S.project = e.target.value; save(); say('project: ' + (S.project || 'none'), 'meta'); q.focus(); };
 projLoad();
 function addFolder() { const f = $('newFolder').value.trim(); if (f) post('/api/folder', {add:f}).then(r => { if (r.error) alert(r.error); $('newFolder').value=''; status(); }); }

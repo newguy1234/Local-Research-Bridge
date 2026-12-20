@@ -52,5 +52,15 @@ except ImportError:  # no native window toolkit (e.g. pyobjc missing on macOS): 
     webbrowser.open(URL)
     sys.exit(0)
 
-webview.create_window("Local Research Bridge", URL, width=1320, height=900, min_size=(900, 600), background_color="#1a1a19")
+class Api:
+    """Called from the page as window.pywebview.api.*. The folder dialog belongs to this window, so it opens in
+    front of it; the server's own dialog (a background process) opens behind other windows on Windows."""
+
+    def pick_folder(self):
+        r = webview.windows[0].create_file_dialog(webview.FileDialog.FOLDER)
+        return r[0] if r else ""
+
+
+webview.create_window("Local Research Bridge", URL, width=1320, height=900, min_size=(900, 600), background_color="#1a1a19",
+                      js_api=Api())
 webview.start(icon=str(HERE / "bridge.ico"), private_mode=False, storage_path=str(HERE / "data" / "webview"))
