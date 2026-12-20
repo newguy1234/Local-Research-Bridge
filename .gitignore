@@ -13,3 +13,4 @@ data/goals/
 data/terminal/
 # your own data (chats, memory, knowledge graph, goals, private filters) never goes public
 data/
+ollama.log

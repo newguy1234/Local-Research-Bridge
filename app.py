@@ -616,6 +616,13 @@ def get(path):
 
 
 def free_gpu_mb():
+    if plat.IS_MAC:  # unified memory: Metal shares the RAM (no nvidia-smi; before this every request ran with num_gpu 0).
+        # Budget = a fixed share of RAM minus models Ollama already holds; macOS pages other apps out as needed.
+        try:
+            held = sum(m.get("size_vram", 0) / 2**20 for m in get("/api/ps")["models"])
+        except Exception:
+            held = 0
+        return int(max(0, plat.mac_gpu_total_mb() - held))
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
                              capture_output=True, text=True, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
@@ -845,8 +852,18 @@ def max_fit_ctx(model):
     return c
 
 
+CJK_CHARS = re.compile(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]")
+
+
+def text_tokens(s):
+    """Rough token count: ~3.2 characters per token for English and code, but ~1.3 tokens per Chinese character
+    (the old chars/3.2 guess undercounted Chinese about 4x, so Chinese conversations overflowed the context)."""
+    cjk = len(CJK_CHARS.findall(s))
+    return (len(s) - cjk) / 3.2 + cjk * 1.3
+
+
 def est_tokens(msgs, tools=()):
-    return (sum(len(json.dumps(m, ensure_ascii=False)) for m in msgs) + len(json.dumps(list(tools)))) / 3.2
+    return sum(text_tokens(json.dumps(m, ensure_ascii=False)) for m in msgs) + len(json.dumps(list(tools))) / 3.2
 
 
 def fit_history(msgs, ctx, tools=(), reply=2500):

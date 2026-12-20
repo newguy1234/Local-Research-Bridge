@@ -1,6 +1,7 @@
 """What differs between Windows and macOS/Linux, in one place: virtual-environment layout, the shell commands run
 in, stopping a process tree, checking a pid, keeping the machine awake, and the folder picker."""
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -178,3 +179,32 @@ def pick_folder():
 def browser_channels():
     """Playwright channels to try, in order: the system browser first, then Playwright's own Chromium (None)."""
     return ["msedge", "chrome", None] if IS_WIN else ["chrome", "msedge", None]
+
+
+# ------------------------------------------------------------------ memory for models
+def total_ram_mb():
+    try:
+        if IS_MAC:
+            return int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5).stdout) / 2**20
+        if not IS_WIN:
+            return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**20
+    except Exception:
+        pass
+    return 0
+
+
+def mac_gpu_free_mb():
+    """Apple Silicon has no separate GPU memory: Metal may use roughly 70% of the unified RAM. Free = that cap minus
+    what other programs hold now (free + inactive + speculative + purgeable pages are reclaimable)."""
+    try:
+        out = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout
+        page = int(re.search(r"page size of (\d+)", out).group(1))
+        pages = lambda k: int((re.search(rf"{k}:\s+(\d+)", out) or [0, 0])[1])
+        reclaimable = (pages("Pages free") + pages("Pages inactive") + pages("Pages speculative") + pages("Pages purgeable")) * page / 2**20
+        return max(0, min(reclaimable, total_ram_mb() * 0.70))
+    except Exception:
+        return 0
+
+
+def mac_gpu_total_mb():
+    return total_ram_mb() * 0.62 if IS_MAC else 0

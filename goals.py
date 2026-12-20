@@ -35,6 +35,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import guard
+import goal_recovery as recovery
 import platform_util as plat
 import workbench
 
@@ -165,6 +166,8 @@ def set_overseer(gid, model):
 
 
 def gpu_total_mb():
+    if plat.IS_MAC:
+        return plat.mac_gpu_total_mb()
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"], capture_output=True, text=True,
                              timeout=10, creationflags=CREATE_NO_WINDOW).stdout
@@ -750,11 +753,14 @@ class Runner:
         else:
             loaded = [m for m in a.get("/api/ps")["models"] if m["name"] == model]
             want = ctx_force or min(ctx_cap, a.max_fit_ctx(model))  # ctx_force: more context than fits the GPU (rest runs on the CPU)
+            want = max(recovery.CTX_FLOOR, int(want * getattr(self, "scale", 1.0)))  # smaller after context/memory errors
             ctx = loaded[0].get("context_length") if loaded and loaded[0].get("context_length", 0) >= want else want
             if loaded and ctx != loaded[0].get("context_length"):
                 loaded = []
             if not loaded:
                 a.unload_all()
+        est = getattr(a, "text_tokens", lambda s: len(s) / 3.2)
+        prompt = recovery.fit_prompt(prompt, ctx - max_tokens - est(system or "") - 300, est)  # never let Ollama cut the brief
         msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
         req = {"model": model, "messages": msgs, "stream": False, "format": "json",
                "keep_alive": os.environ.get("BRIDGE_KEEP_ALIVE", "30m"), "think": False,
@@ -796,6 +802,8 @@ class Runner:
                 "_goal": gid, "preload": True, "cmd_cap_s": cmd_cap_s, "all_tools": True,
                 "role_system": role_prompt(g, "lit_reviewer" if (g.get("lit_need") or g.get("lit_due")) else "worker")
                 + ("\n\n" + role_prompt(g, "worker") if (g.get("lit_need") or g.get("lit_due")) else "")}
+        if recovery.ctx_scale(g) < 1:  # after context/memory errors: a smaller, fixed context instead of the same failing request
+            opts["ctx"] = max(recovery.CTX_FLOOR, int(16384 * recovery.ctx_scale(g)))
         workbench.OFFLINE = bool(g.get("offline"))
         if g.get("offline"):
             opts["offline"] = True
@@ -845,6 +853,18 @@ class Runner:
 
     def run(self, gid):
         CTRL.pop(gid, None)
+        cp = recovery.crashed(gdir(gid))
+        if cp:  # the app died during a round: count it, and block a round that keeps crashing
+            recovery.end(gdir(gid))
+            with _lock:
+                g = load(gid)
+                act, _, why = recovery.on_error(g, RuntimeError(f"crash: the app stopped during round {cp.get('round')} ({cp.get('phase')})"))
+                if act == "block":
+                    g["status"], g["blocked_reason"] = "blocked", why
+                save(g)
+            journal(gid, f"- **resumed after a crash** in round {cp.get('round')} ({cp.get('phase')})" + (f"; **blocked**: {why}" if act == "block" else ""))
+            if act == "block":
+                return
         env = load(gid).get("env")
         if env and plat.is_venv(env):
             workbench.ENV_OF[f"goal-{gid}"] = env  # the Python environment you chose for this goal
@@ -874,14 +894,21 @@ class Runner:
             try:
                 if CTRL.get(gid) in ("stop", "pause"):
                     raise Halt(CTRL[gid])
-                if not g["checks"]:
-                    self.plan(g)
-                elif g.get("waiting"):
-                    self.wait(g)
-                else:
-                    self.round(g)
+                self.scale = recovery.ctx_scale(g)
+                phase = "plan" if not g["checks"] else "wait" if g.get("waiting") else "round"
+                recovery.begin(gdir(gid), g, phase)
+                try:
+                    if phase == "plan":
+                        self.plan(g)
+                    elif phase == "wait":
+                        self.wait(g)
+                    else:
+                        self.round(g)
+                finally:
+                    recovery.end(gdir(gid))  # ended (well or not) without the process dying
                 with _lock:
                     g = load(gid)
+                    recovery.on_success(g)
                     g["errors"] = 0
                     g["last_turn"] = datetime.now().isoformat(timespec="seconds")
                     save(g)
@@ -906,9 +933,18 @@ class Runner:
                 with _lock:
                     g = load(gid)
                     g["errors"] = g.get("errors", 0) + 1
+                    act, wait_s, why = recovery.on_error(g, e)
+                    if act == "block":  # never send the same failing request forever: stop and say what to fix
+                        g["status"], g["blocked_reason"] = "blocked", why
                     save(g)
-                journal(gid, f"- round {g['round']} error: {type(e).__name__}: {str(e)[:300]}")
-                time.sleep(min(600, 30 * g["errors"]))  # keep trying; back off when errors repeat
+                journal(gid, f"- round {g['round']} error: {type(e).__name__}: {str(e)[:300]}\n  - recovery: " + ("**blocked**: " if act == "block" else f"retry in {wait_s} s, ") + why)
+                if act == "block":
+                    self.app.unload_all()
+                    return
+                for _ in range(int(wait_s // 5)):  # wait, but answer pause/stop at once
+                    if CTRL.get(gid) in ("stop", "pause"):
+                        break
+                    time.sleep(5)
 
     def finish(self, g, status, why):
         with _lock:
@@ -1985,7 +2021,10 @@ def control(gid, what, comment=""):
                 CTRL[gid] = what
             elif g["status"] in ("queued", "awaiting_approval", "paused") and not (what == "pause" and g["status"] == "paused"):
                 g["status"] = "stopped" if what == "stop" else "paused"
-        elif what == "resume" and g["status"] in ("paused", "out_of_time", "failed", "stopped"):
+        elif what == "resume" and g["status"] in ("paused", "out_of_time", "failed", "stopped", "blocked"):
+            g.pop("blocked_reason", None)
+            if g.get("recovery"):
+                g["recovery"].update(streak=0, fp="")
             if g.get("deadline") and datetime.now() >= datetime.fromisoformat(g["deadline"]):
                 g["deadline"] = None  # resumed after the limit: no limit (stop it yourself)
             g["status"] = "queued" if g["checks"] else "queued"
