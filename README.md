@@ -8,6 +8,17 @@ A local research and coding assistant for Ollama models, with your paper library
 - **Data:** `data/` (knowledge graph, memory, timers and results, browser profile, Paper Atlas DB). The paper library stays on OneDrive (`ClaudePaperLibrary`); only its PDFs are readable.
 - **Requires:** Ollama running locally; Microsoft Edge for the window and the local browser.
 
+## macOS and Linux
+
+- **Start:** run `./start-mac.command` (double-click it in Finder on a Mac). The first run builds `.venv`; it also starts
+  Ollama if it is installed but not running, then opens the app (native window if pywebview can start, else your browser).
+- **Differences from Windows:** commands run in bash instead of PowerShell; environments use `.venv/bin/python`; the local
+  browser uses Chrome or Edge if installed, else Playwright's Chromium (`.venv/bin/python -m playwright install chromium`);
+  the folder picker is the macOS dialog; goal runs keep the Mac awake with `caffeinate`. Timers only fire while the server
+  is running (there is no Task Scheduler wake-up).
+- **Model:** on a 16 GB Mac use an ~8B model such as `qwen3:8b`. If the selected model is not installed, the app now
+  falls back to an installed one and says so.
+
 ## Public release notes
 
 - **Your data stays local:** `data/` (chats, memory, knowledge graph, goals, settings) is git-ignored.

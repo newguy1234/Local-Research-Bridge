@@ -36,6 +36,7 @@ import sys
 import workbench
 import goals
 from mcp_client import MCPHub
+import platform_util as plat
 from urllib.parse import parse_qs, urlparse
 
 HERE = Path(__file__).resolve().parent
@@ -45,12 +46,12 @@ if not OLLAMA.startswith("http"):
     OLLAMA = "http://" + OLLAMA
 NOTES = HERE / "data" / "notes.md"
 DEFAULT_MODEL = os.environ.get("BRIDGE_MODEL", "qwen3.8:27b")
-CLAUDE = shutil.which("claude") or str(Path.home() / ".local/bin/claude.exe")
+CLAUDE = shutil.which("claude") or str(Path.home() / ".local/bin" / ("claude.exe" if plat.IS_WIN else "claude"))
 store = rag.Store()
 hub = MCPHub()
 STATE = {"index": "not built"}
 
-SYSTEM = """Your own code (this app, Local Research Bridge) is in """ + str(HERE) + """; with code on you may read and improve it: edit_file, check with run_command (cwd = that folder) '.venv\\Scripts\\python.exe -m py_compile app.py', commit with 'git add -A; git commit -m "self-edit: ..."', then restart_app. The improve-app harness does this step by step.
+SYSTEM = """Your own code (this app, Local Research Bridge) is in """ + str(HERE) + """; with code on you may read and improve it: edit_file, check with run_command (cwd = that folder) '""" + str(plat.venv_python(HERE / ".venv")) + """ -m py_compile app.py', commit with 'git add -A; git commit -m "self-edit: ..."', then restart_app. The improve-app harness does this step by step.
 You are a careful research assistant for computer-science research, running locally.
 Use your tools: search_papers for the paper library, search_files for the user's folders, read_paper / read_file
 to read the source before you rely on it, list_dir to look around, the atlas_* tools (Paper Atlas) to find new papers
@@ -76,7 +77,7 @@ CODE_TOOLS = [
      "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
     {"type": "function", "function": {"name": "edit_file", "description": "Replace one exact snippet in a file inside an added folder. If the snippet occurs several times, the reply lists the line where each occurrence starts; pass line=<that line> to replace that occurrence.",
      "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}, "line": {"type": "integer", "description": "only when the snippet occurs several times: the line where the one to replace starts"}}, "required": ["path", "old", "new"]}}},
-    {"type": "function", "function": {"name": "run_command", "description": "Run a PowerShell command (tests, scripts) in an added folder. Returns the exit code and the last 6000 characters of output.",
+    {"type": "function", "function": {"name": "run_command", "description": "Run a " + plat.SHELL_NAME + " command (tests, scripts) in an added folder. Returns the exit code and the last 6000 characters of output.",
      "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "cwd": {"type": "string"}, "timeout_s": {"type": "integer"}}, "required": ["command"]}}},
 ]
 APPROVALS = {}  # id -> {"event", "ok"}
@@ -269,7 +270,7 @@ def run_tool(name, args, opts):
                     return "Refused (unattended run): " + inst
                 if (inst or needs_ok(opts, "command", a["command"])) and not ask_approval(emit, "command", cwd + "> " + a["command"] + ("\n\n" + inst if inst else "")):
                     return "The user declined this command."
-                r = subprocess.run(["powershell", "-NoProfile", "-Command", workbench.ps_compat(a["command"])], cwd=cwd, capture_output=True, env=workbench.env_vars(env_dir),
+                r = subprocess.run(plat.shell_argv(a["command"]), cwd=cwd, capture_output=True, env=workbench.env_vars(env_dir),
                                    text=True, encoding="utf-8", errors="replace", timeout=min(int(a.get("timeout_s") or 600), int(opts.get("cmd_cap_s") or 10**6)), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 return "exit code " + str(r.returncode) + "\n" + (r.stdout + r.stderr)[-6000:]
             p = Path(a["path"])
@@ -882,9 +883,27 @@ def text_tool_calls(text, names):
     return calls
 
 
+def installed_models():
+    try:
+        return [m["name"] for m in get("/api/tags")["models"]]
+    except Exception:
+        return []
+
+
+def resolve_model(model, emit=None):
+    """Use the chosen model if Ollama has it; else the default, else the first installed one (and say so)."""
+    have = installed_models()
+    if not have or model in have or (":" not in model and model + ":latest" in have):
+        return model
+    pick = DEFAULT_MODEL if DEFAULT_MODEL in have else have[0]
+    if emit:
+        emit({"type": "info", "text": f"{model} is not installed in Ollama; using {pick}. Pick another in the model menu or the Models tab."})
+    return pick
+
+
 def chat(body, emit):
     opts = body.get("options", {})
-    model = body["model"]
+    model = body["model"] = resolve_model(body["model"], emit)
     cid = body.get("chat_id") or ""
     if cid:
         with INBOX_LOCK:
@@ -1217,12 +1236,7 @@ def unload_all(keep=None):
 
 
 def pick_folder():
-    ps = ("Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; "
-          "$f.Description = 'Choose a folder for Local Research Bridge'; $f.ShowNewFolderButton = $false; "
-          "$w = New-Object System.Windows.Forms.Form; $w.TopMost = $true; "
-          "if ($f.ShowDialog($w) -eq 'OK') { $f.SelectedPath }")
-    r = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", ps], capture_output=True, text=True, timeout=600)
-    return r.stdout.strip()
+    return plat.pick_folder()
 
 
 # ---------------- background indexing ----------------
@@ -1348,14 +1362,7 @@ class H(BaseHTTPRequestHandler):
         if u.path in ("/", "/index.html"):
             return self.send(200, (HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
         if u.path == "/api/status":
-            try:
-                procs = [{"pid": int(p["pid"]), "name": p["name"]} for p in (subprocess.run(
-                    ["powershell", "-NoProfile", "-Command",
-                     "(Get-Process | Select-Object Id, Name | ConvertTo-Json -Compress) -split ',' | Select-String '\\{'"],
-                    capture_output=True, text=True, timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-                    .replace('"', "'").split("\n")) if p.strip() and p.startswith("{")]
-            except Exception:
-                procs = []
+            procs = plat.list_processes()  # the old PowerShell listing split JSON on commas and always came back empty
             try:
                 models = [{"name": m["name"], "gb": round(m["size"] / 1e9, 1)} for m in get("/api/tags")["models"]]
                 loaded = [{"name": m["name"], "gpu": m.get("size_vram", 0) > 0} for m in get("/api/ps")["models"]]

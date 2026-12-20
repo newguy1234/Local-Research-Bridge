@@ -17,6 +17,8 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import platform_util as plat
+
 HERE = Path(__file__).resolve().parent
 FILE = HERE / "data" / "tasks.json"
 RESULTS = HERE / "data" / "task_results"
@@ -93,6 +95,8 @@ def listing():
 def set_wake():
     """Keep one Windows scheduled task that starts the app (in the background) at the next due time."""
     due = sorted(t["due"] for t in _load() if t["status"] in ("waiting",))
+    if not plat.IS_WIN:  # no Task Scheduler: timers fire while the server runs (keep it running, or use launchd/cron)
+        return None
     if not due:
         subprocess.run(["schtasks", "/Delete", "/TN", WAKE_NAME, "/F"], capture_output=True)
         return None

@@ -8,6 +8,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+import platform_util as plat
+
 HERE = Path(__file__).resolve().parent
 URL = f"http://127.0.0.1:{os.environ.get('BRIDGE_PORT', '8790')}"
 
@@ -22,10 +24,13 @@ def up():
 
 if not up():
     log = open(HERE / "bridge.log", "a", encoding="utf-8")
-    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    py = Path(sys.executable).with_name("python.exe")
+    py = plat.python_of(sys.executable)
     env = dict(os.environ, BRIDGE_HEADLESS="1" if "--headless" in sys.argv else "0")
-    subprocess.Popen([str(py), str(HERE / "app.py")], cwd=str(HERE), stdout=log, stderr=log, creationflags=flags, env=env)
+    if plat.IS_WIN:
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        subprocess.Popen([str(py), str(HERE / "app.py")], cwd=str(HERE), stdout=log, stderr=log, creationflags=flags, env=env)
+    else:  # its own session, so it keeps running after this window closes
+        subprocess.Popen([str(py), str(HERE / "app.py")], cwd=str(HERE), stdout=log, stderr=log, start_new_session=True, env=env)
     for _ in range(60):
         if up():
             break
@@ -37,7 +42,12 @@ try:  # own taskbar entry and icon instead of python's
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LocalResearchBridge.App")
 except Exception:
     pass
-import webview  # noqa: E402
+try:
+    import webview  # noqa: E402
+except ImportError:  # no native window toolkit (e.g. pyobjc missing on macOS): use the default browser
+    import webbrowser
+    webbrowser.open(URL)
+    sys.exit(0)
 
 webview.create_window("Local Research Bridge", URL, width=1320, height=900, min_size=(900, 600), background_color="#1a1a19")
 webview.start(icon=str(HERE / "bridge.ico"), private_mode=False, storage_path=str(HERE / "data" / "webview"))

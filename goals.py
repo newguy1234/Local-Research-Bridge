@@ -35,6 +35,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import guard
+import platform_util as plat
 import workbench
 
 HERE = Path(__file__).resolve().parent
@@ -270,14 +271,7 @@ def check_files(g):
 # ------------------------------------------------------------------ background jobs
 def _alive(pid):
     """Is the process still running? (OpenProcess + GetExitCodeProcess; never signals it)"""
-    k = ctypes.windll.kernel32
-    h = k.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
-    if not h:
-        return False
-    code = ctypes.c_ulong()
-    ok = k.GetExitCodeProcess(h, ctypes.byref(code))
-    k.CloseHandle(h)
-    return bool(ok) and code.value == 259  # STILL_ACTIVE
+    return plat.pid_alive(pid)
 
 
 def _tail(path, n=3000):
@@ -350,11 +344,11 @@ def run_tool(name, a, opts, needs_ok=None):
             jid += str(len(g["jobs"]) + 1)
         jd = gdir(gid) / "jobs"
         jd.mkdir(exist_ok=True)
-        ps1, log = jd / f"{jid}.ps1", jd / f"{jid}.log"
-        ps1.write_text(f"$ErrorActionPreference = 'Continue'\n{cmd}\n\"[job finished, exit code $LASTEXITCODE]\"\n", encoding="utf-8-sig")
-        p = subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)], cwd=guard.project_folder(g["project"]),
+        ps1, log = jd / f"{jid}{plat.script_suffix()}", jd / f"{jid}.log"
+        ps1.write_text(plat.job_script(cmd), encoding="utf-8-sig" if plat.IS_WIN else "utf-8")
+        p = subprocess.Popen(plat.script_argv(ps1), cwd=guard.project_folder(g["project"]),
                              env=workbench.env_vars(workbench.env_for(f"goal-{gid}", guard.project_folder(g["project"]))),
-                             stdout=open(log, "wb"), stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW)
+                             stdout=open(log, "wb"), stderr=subprocess.STDOUT, **plat.popen_group_kwargs())
         with _lock:
             g = load(gid)
             g["jobs"][jid] = {"command": cmd, "pid": p.pid, "log": str(log), "started": datetime.now().isoformat(timespec="seconds"), "status": "running"}
@@ -369,7 +363,7 @@ def run_tool(name, a, opts, needs_ok=None):
     if name == "job_status":
         return f"{jid}: {j['status']}" + (f", exit code {j.get('exit')}" if j["status"] == "finished" else "") + f"\nlog end:\n{tail}"
     if name == "stop_job":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(j["pid"])], capture_output=True, creationflags=CREATE_NO_WINDOW)
+        plat.kill_tree(j["pid"])
         return f"{jid} stopped."
     if name == "wait_job":
         if j["status"] == "finished":
@@ -426,10 +420,7 @@ def scam_scan(diffs):
 
 def keep_awake(on):
     """While a goal runs, Windows may not sleep (the run stops if the PC sleeps)."""
-    try:
-        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | (0x00000001 if on else 0))
-    except Exception:
-        pass
+    plat.keep_awake(on)
 
 
 class Runner:
@@ -524,7 +515,7 @@ class Runner:
     def run(self, gid):
         CTRL.pop(gid, None)
         env = load(gid).get("env")
-        if env and Path(env, "Scripts", "python.exe").exists():
+        if env and plat.is_venv(env):
             workbench.ENV_OF[f"goal-{gid}"] = env  # the Python environment you chose for this goal
         while True:
             with _lock:
@@ -673,7 +664,7 @@ PROPOSED: {json.dumps({'checks': checks, 'protect': draft.get('protect') or []},
         for c in checks:
             c["pass_if"] = str(c.get("pass_if", "exit code 0"))
             try:
-                r = subprocess.run(["powershell", "-NoProfile", "-Command", c["verify"]], cwd=folder, capture_output=True, text=True, encoding="utf-8",
+                r = subprocess.run(plat.shell_argv(c["verify"]), cwd=folder, capture_output=True, text=True, encoding="utf-8",
                                    errors="replace", timeout=300, env=env, creationflags=CREATE_NO_WINDOW)
                 c["dry_run"] = f"exit {r.returncode}: " + (r.stdout + r.stderr)[-600:]
             except subprocess.TimeoutExpired:
@@ -697,7 +688,7 @@ Return JSON: {{"checks": [{{"text": "...", "verify": "...", "pass_if": "...", "s
                     dst.write_text(new["script"], encoding="utf-8")
                 old.update(text=new.get("text") or old["text"], verify=new["verify"], pass_if=str(new.get("pass_if") or old["pass_if"]))
                 try:
-                    r = subprocess.run(["powershell", "-NoProfile", "-Command", old["verify"]], cwd=folder, capture_output=True, text=True, encoding="utf-8",
+                    r = subprocess.run(plat.shell_argv(old["verify"]), cwd=folder, capture_output=True, text=True, encoding="utf-8",
                                        errors="replace", timeout=300, env=env, creationflags=CREATE_NO_WINDOW)
                     old["dry_run"] = "(rewritten) exit " + str(r.returncode) + ": " + (r.stdout + r.stderr)[-600:]
                 except subprocess.TimeoutExpired:
@@ -717,7 +708,7 @@ Return JSON: {{"checks": [{{"text": "...", "verify": "...", "pass_if": "...", "s
                 continue
             for attempt in range(2):
                 try:
-                    r = subprocess.run(["powershell", "-NoProfile", "-Command", c["verify"]], cwd=folder, capture_output=True, text=True,
+                    r = subprocess.run(plat.shell_argv(c["verify"]), cwd=folder, capture_output=True, text=True,
                                        encoding="utf-8", errors="replace", timeout=int(c.get("timeout_min") or 30) * 60, creationflags=CREATE_NO_WINDOW,
                                        env=workbench.env_vars(workbench.env_for(f"goal-{g['id']}", folder)))
                     out = (r.stdout + r.stderr)[-6000:]
@@ -1121,7 +1112,7 @@ Return JSON: {{"status": "healthy" | "problem", "note": "one line on what the lo
             hard = any(x in sig for x in ("traceback", "out of memory", "nan/inf loss"))
             # the job may be stopped only when the log itself shows a hard failure (a small model alone cannot stop it)
             if hard and (v.get("stop") or not over) and _alive(j["pid"]):
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(j["pid"])], capture_output=True, creationflags=CREATE_NO_WINDOW)
+                plat.kill_tree(j["pid"])
                 journal(gid, f"- job **{w['job']}** stopped by the overseer: {', '.join(sig)}" + (f" ({v.get('note')})" if v.get("note") else ""))
                 why = "the overseer stopped the job: " + ", ".join(sig)
                 time.sleep(3)
@@ -1323,7 +1314,7 @@ def delete_goal(gid):
             raise ValueError("stopping it first: delete again in a few seconds")
         for j in (g.get("jobs") or {}).values():
             if j.get("status") == "running":
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(j["pid"])], capture_output=True, creationflags=CREATE_NO_WINDOW)
+                plat.kill_tree(j["pid"])
         d = GOALS / "_deleted"
         d.mkdir(exist_ok=True)
         shutil.move(str(gdir(gid)), str(d / gid))

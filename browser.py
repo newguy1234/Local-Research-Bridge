@@ -33,8 +33,17 @@ def _page(headless=False):
     with _lock:
         if _state["ctx"] is None:
             _state["pw"] = sync_playwright().start()
-            _state["ctx"] = _state["pw"].chromium.launch_persistent_context(str(PROFILE), channel="msedge", headless=headless,
-                                                                             viewport={"width": 1280, "height": 860})
+            import platform_util as plat
+            err = None
+            for ch in plat.browser_channels():  # Edge/Chrome if installed, else Playwright's own Chromium
+                try:
+                    _state["ctx"] = _state["pw"].chromium.launch_persistent_context(
+                        str(PROFILE), headless=headless, viewport={"width": 1280, "height": 860}, **({"channel": ch} if ch else {}))
+                    break
+                except Exception as e:
+                    err = e
+            if _state["ctx"] is None:
+                raise RuntimeError(f"No browser could start ({err}). Install Chrome or Edge, or run: python -m playwright install chromium")
             _state["page"] = _state["ctx"].pages[0] if _state["ctx"].pages else _state["ctx"].new_page()
         return _state["page"]
 

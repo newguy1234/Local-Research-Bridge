@@ -22,6 +22,7 @@ import uuid
 from pathlib import Path
 
 import guard
+import platform_util as plat
 
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -35,10 +36,14 @@ PY_DANGER = re.compile(r"(?i)shutil\.rmtree|os\.remove|os\.unlink|\.unlink\(|os\
 
 def base_python():
     """A real Python (not the Store stub) to build environments from."""
-    for p in sorted((Path.home() / ".local" / "python").glob("cpython-3.1*/python.exe"), reverse=True):
-        return str(p)
-    for p in sorted((Path.home() / ".python").glob("cpython-3.1*/python.exe"), reverse=True):
-        return str(p)
+    exe = "python.exe" if plat.IS_WIN else "bin/python3"
+    for base in (Path.home() / ".local" / "python", Path.home() / ".python"):
+        for p in sorted(base.glob("cpython-3.1*/" + exe), reverse=True):
+            return str(p)
+    if not plat.IS_WIN:  # macOS/Linux: the system or Homebrew Python is a real one
+        for name in ("python3.12", "python3.11", "python3.13", "python3"):
+            if shutil.which(name):
+                return shutil.which(name)
     return ""
 
 
@@ -61,7 +66,7 @@ def envs(folder):
         pass
     seen = set()
     for c in cands:
-        if (c / "Scripts" / "python.exe").exists() and c.resolve() not in seen:
+        if plat.is_venv(c) and c.resolve() not in seen:
             seen.add(c.resolve())
             out.append((str(c.relative_to(root)), str(c), (c / MARK).exists()))
     return out
@@ -73,7 +78,7 @@ BASE_KIT = ["numpy", "pandas", "scipy", "scikit-learn", "matplotlib", "tqdm", "r
 def make_env(folder, name=".venv", packages=()):
     root = Path(folder)
     d = root / name if name == ".venv" else root / ".venvs" / re.sub(r"[^\w.-]", "", name)
-    if (d / "Scripts" / "python.exe").exists():
+    if plat.is_venv(d):
         return str(d), "exists"
     uv, py = uv_exe(), base_python()
     if uv:
@@ -82,13 +87,13 @@ def make_env(folder, name=".venv", packages=()):
         r = subprocess.run([py, "-m", "venv", str(d)], capture_output=True, text=True, creationflags=CREATE_NO_WINDOW, timeout=300)
     else:
         return "", "no Python found to build an environment from"
-    if r.returncode or not (d / "Scripts" / "python.exe").exists():
+    if r.returncode or not plat.is_venv(d):
         return "", (r.stdout + r.stderr)[-800:]
     (d / MARK).write_text("This environment was made by the Local Research Bridge; its agents may install packages here.\n", encoding="utf-8")
     msg = "made"
     packages = list(BASE_KIT) + [x for x in packages if x not in BASE_KIT]  # the usual data tools, so code can run at once
     if packages:
-        r = subprocess.run(([uv, "pip", "install", "-p", str(d / "Scripts" / "python.exe")] if uv else [str(d / "Scripts" / "python.exe"), "-m", "pip", "install"]) + list(packages),
+        r = subprocess.run(([uv, "pip", "install", "-p", str(plat.venv_python(d))] if uv else [str(plat.venv_python(d)), "-m", "pip", "install"]) + list(packages),
                            capture_output=True, text=True, creationflags=CREATE_NO_WINDOW, timeout=1800)
         msg += "; install " + ("ok" if r.returncode == 0 else "failed: " + (r.stdout + r.stderr)[-600:])
     return str(d), msg
@@ -96,7 +101,7 @@ def make_env(folder, name=".venv", packages=()):
 
 def env_for(key, folder):
     """The environment a session uses: its chosen one, else the project's root env, else a new one the app makes."""
-    if key in ENV_OF and Path(ENV_OF[key], "Scripts", "python.exe").exists():
+    if key in ENV_OF and plat.is_venv(ENV_OF[key]):
         return ENV_OF[key]
     if not folder:
         return ""
@@ -115,12 +120,12 @@ def env_for(key, folder):
 
 
 def has_torch(env):
-    return bool(env) and (Path(env) / "Lib" / "site-packages" / "torch").is_dir()
+    return bool(env) and (plat.site_packages(env) / "torch").is_dir()
 
 
 def torch_info(env):
     """torch version and its CUDA build, read from the files (no import, so it is instant)."""
-    v = Path(env or "") / "Lib" / "site-packages" / "torch" / "version.py"
+    v = plat.site_packages(env or ".") / "torch" / "version.py"
     try:
         t = v.read_text(encoding="utf-8")
     except OSError:
@@ -201,7 +206,7 @@ def env_vars(env):
     e.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
     if env:
         e["VIRTUAL_ENV"] = env
-        e["PATH"] = str(Path(env) / "Scripts") + os.pathsep + e.get("PATH", "")
+        e["PATH"] = str(plat.venv_bin(env)) + os.pathsep + e.get("PATH", "")
     e.pop("PYTHONHOME", None)
     return e
 
@@ -239,7 +244,7 @@ SECRET = re.compile(r"\b(sk-(or-v1-|proj-|ant-)?[A-Za-z0-9_-]{24,}|gsk_[A-Za-z0-
 class _Proc:
     def __init__(self, argv, cwd, env):
         self.p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  creationflags=CREATE_NO_WINDOW)
+                                  **plat.popen_group_kwargs())
         self.q = queue.Queue()
         self.busy = False
         self.used = time.time()
@@ -273,7 +278,7 @@ class _Proc:
         return self.p.poll() is None
 
     def kill(self):
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.p.pid)], capture_output=True, creationflags=CREATE_NO_WINDOW)
+        plat.kill_tree(self.p.pid)
 
 
 
@@ -301,8 +306,33 @@ def ps_compat(cmd):
     return out
 
 
+class BashShell(_Proc):
+    """A bash (macOS/Linux) that keeps its folder and variables between commands."""
+    def __init__(self, cwd, env):
+        super().__init__([shutil.which("bash") or "/bin/sh", "--noprofile", "--norc", "-s"], cwd, env)
+        self.sent = "__BRIDGE_DONE_" + uuid.uuid4().hex[:8] + "__"
+        self.dir = HERE / "data" / "terminal"
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    def run(self, cmd, timeout):
+        if not self.busy:
+            sh = self.dir / f"cmd_{self.p.pid}.sh"
+            sh.write_text(cmd + "\n", encoding="utf-8")
+            line = f". '{sh}' 2>&1 </dev/null; echo \"\n{self.sent} $? $(pwd)\"\n"
+            self.p.stdin.write(line.encode("utf-8"))
+            self.p.stdin.flush()
+            self.busy = True
+        self.used = time.time()
+        return self.collect(self.sent, timeout)
+
+
 class Shell(_Proc):
-    """A PowerShell that keeps its folder and variables between commands."""
+    """A PowerShell that keeps its folder and variables between commands (bash on macOS/Linux)."""
+    def __new__(cls, cwd, env):
+        if not plat.IS_WIN:
+            return BashShell(cwd, env)
+        return super().__new__(cls)
+
     def __init__(self, cwd, env):
         super().__init__(["powershell", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"], cwd, env)
         self.sent = "__BRIDGE_DONE_" + uuid.uuid4().hex[:8] + "__"
@@ -361,7 +391,7 @@ class Repl(_Proc):
         if not src.exists() or src.read_text(encoding="utf-8") != REPL_SRC:
             src.write_text(REPL_SRC, encoding="utf-8")
         self.sent = "__BRIDGE_PY_" + uuid.uuid4().hex[:8] + "__"
-        py = str(Path(env) / "Scripts" / "python.exe") if env else base_python()
+        py = str(plat.venv_python(env)) if env else base_python()
         super().__init__([py, "-u", str(src), self.sent], cwd, env_vars(env))
 
     def run(self, code, timeout):
@@ -509,7 +539,7 @@ def fetch_data(a, folder, env):
     if not guard._under(dest.resolve(), Path(folder).resolve()):
         return "Refused: dest must be inside the project."
     dest.mkdir(parents=True, exist_ok=True)
-    py = str(Path(env) / "Scripts" / "python.exe") if env else base_python()
+    py = str(plat.venv_python(env)) if env else base_python()
 
     def run(argv, timeout=6 * 3600):
         r = subprocess.run(argv, cwd=folder, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
@@ -530,7 +560,7 @@ def fetch_data(a, folder, env):
             return f"huggingface_hub is not installed in {env}. Install it into an environment you made (python_env create), then retry.\n{out[-400:]}"
         return ("ok" if code == 0 else f"failed (exit {code})") + f"\n{out[-1200:]}" + (listing() if code == 0 else "")
     if src.startswith(("kaggle:", "kaggle-comp:")):
-        kag = shutil.which("kaggle", path=str(Path(env) / "Scripts") + os.pathsep + os.environ.get("PATH", "")) if env else shutil.which("kaggle")
+        kag = shutil.which("kaggle", path=str(plat.venv_bin(env)) + os.pathsep + os.environ.get("PATH", "")) if env else shutil.which("kaggle")
         if not kag:
             return "The kaggle command is not installed in this environment (pip install kaggle into an environment you made). The user's Kaggle login is in ~/.kaggle."
         what = src.split(":", 1)[1]
