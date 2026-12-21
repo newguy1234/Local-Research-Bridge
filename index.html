@@ -108,6 +108,13 @@
   .k { color:var(--faint); }
   .ap { border:1px solid var(--accent); border-radius:8px; padding:8px 12px; margin:6px 0; white-space:pre-wrap; }
   .ap pre { max-height:300px; overflow:auto; margin:6px 0; color:var(--dim); }
+  /* i021: pending approvals live in a sticky banner above every view, not only in
+     the chat log where a manual-mode job looked hung when the card was missed */
+  #approveBanner { display:none; position:sticky; top:0; z-index:50; background:#2a1d1c;
+    border-bottom:2px solid var(--accent); padding:8px 16px; }
+  #approveBanner.on { display:block; }
+  #approveBanner .ap { background:var(--panel); margin:4px 0; }
+  #apBadge { color:var(--accent); font-weight:bold; }
   .fb { margin:0 0 6px 2ch; font-size:12px; color:var(--faint); } .fb span { cursor:pointer; margin-right:10px; } .fb span:hover { color:var(--accent); }
   .ph { color:var(--accent); margin:10px 0 2px; } .ph::before { content:"── "; }
   #attach { margin:0 20px 4px; font-size:12px; color:var(--dim); } #attach span { border:1px solid var(--line); border-radius:4px; padding:0 6px; margin-right:6px; cursor:pointer; }
@@ -185,11 +192,12 @@
 <header>
   <span class="brand">✻ Local Research Bridge</span>
   <nav id="tabs">
-    <button data-v="chatView" class="on">Chat</button><button data-v="libView">Library</button><button data-v="atlasView">Paper Atlas</button><button data-v="agentView">Skills &amp; Harnesses</button><button data-v="kgView">Knowledge</button><button data-v="goalView">Goals</button><button data-v="taskView">Timers</button><button data-v="ctxView">Context &amp; Memory</button><button data-v="modelView">Models<span id="dlBadge" class="k"></span></button><button data-v="impView">Improve</button><button data-v="setView">Settings</button>
+    <button data-v="chatView" class="on">Chat<span id="apBadge"></span></button><button data-v="libView">Library</button><button data-v="atlasView">Paper Atlas</button><button data-v="agentView">Skills &amp; Harnesses</button><button data-v="kgView">Knowledge</button><button data-v="goalView">Goals</button><button data-v="taskView">Timers</button><button data-v="ctxView">Context &amp; Memory</button><button data-v="modelView">Models<span id="dlBadge" class="k"></span></button><button data-v="impView">Improve</button><button data-v="setView">Settings</button>
   </nav>
   <span class="right" id="hdr"></span>
   <button id="panelToggle" title="Toggle side panel (project files, apps, browser, tasks)" onclick="togglePanel()">☰</button>
 </header>
+<div id="approveBanner" role="alert"></div>
 
 <div id="mainWrap">
 <div id="views">
@@ -285,8 +293,9 @@
   <div id="dlList"><div class="k">None yet.</div></div>
   <div id="mOut"></div>
   <h3>Get a model</h3>
-  <div class="row"><input id="pullName" type="text" placeholder="e.g. qwen3:8b" style="width:260px"><button class="b" onclick="pull()">Download into Ollama</button><span id="pullMsg" class="k"></span></div>
+  <div class="row"><input id="pullName" type="text" placeholder="e.g. muse-glimmer-1.5" style="width:260px"><button class="b" onclick="pull()">Download into Ollama</button><span id="pullMsg" class="k"></span></div>
   <h3>Suggested for a 16 GB Mac <span class="k">(click to fill in, then Download)</span></h3>
+  <div class="row"><button class="b" onclick="$('pullName').value='muse-glimmer-1.5'">muse-glimmer-1.5</button><span class="k">19 GB · default model: Meta Muse Glimmer 1.5 (30B, tools/thinking/vision, 1M context); needs Ollama 0.40.25+ and a 24 GB GPU. muse-glimmer-1.5:30b-nvfp4 needs MLX (Apple silicon): Ollama 0.40.25 on Windows refuses it ("MLX runtime is not available", checked 2026-12-21), so it cannot be benchmarked on this PC</span></div>
   <div class="row"><button class="b" onclick="$('pullName').value='qwen3:8b'">qwen3:8b</button><span class="k">5.2 GB · best all-rounder; strong Mandarin and Cantonese; tools and thinking</span></div>
   <div class="row"><button class="b" onclick="$('pullName').value='hermes3:8b'">hermes3:8b</button><span class="k">4.7 GB · Nous Hermes 3 (Llama 3.1): follows instructions and roles closely, good tool calls; weaker at Chinese, no thinking mode</span></div>
   <div class="row"><button class="b" onclick="$('pullName').value='qwen3:4b'">qwen3:4b</button><span class="k">2.6 GB · fast, for quick questions or as the critic / watcher model</span></div>
@@ -306,9 +315,32 @@
 </div></section>
 
 <section id="setView" class="view"><div class="wrap">
+  <h3>SET UP: DESKTOP BUTTON</h3>
+  <div class="k">One click on your Desktop opens the app (starts the server if needed, brings the window to the front if it is already running). Setup creates it for you; this button creates or repairs it.</div>
+  <div class="row"><button class="b" onclick="shortcutCreate()">CREATE DESKTOP SHORTCUT</button><span id="shortcutMsg" class="k"></span></div>
   <h3>Updates</h3>
   <div class="row"><button class="b" onclick="updCheck()">Check for updates</button><button class="b" id="updApply" style="display:none" onclick="updApply()">Install update and restart</button><span id="updMsg" class="k"></span></div>
   <div id="updLog" class="k"></div>
+  <h3>Push app updates to GitHub</h3>
+  <div class="k">Publishes <b>app code only</b>. Conversations, papers, chats, memory, goals and everything in <span class="tag">data/</span> and <span class="tag">index/</span>, plus backups, logs, PDFs and secrets, are never staged. Preview first: you see the exact file list and what was excluded before anything is committed or pushed.</div>
+  <div class="row"><button class="b" onclick="gitPreview()">Preview push to GitHub</button><span id="gitMsg" class="k"></span></div>
+  <div class="row"><label><input type="checkbox" id="gitAuto" onchange="localStorage.lrbGitAuto=this.checked?'1':''"> allow Muse to push app updates without asking when preview is clean</label></div>
+  <div class="k">Unattended push still runs the same privacy preview first and is blocked by any private-file warning; it only skips the second click.</div>
+  <div id="gitPreview" class="k"></div>
+  <div class="row" id="gitConfirmRow" style="display:none"><input id="gitCommitMsg" type="text" value="App update" maxlength="200" style="flex:1"><button class="b" onclick="gitPublish()">Confirm commit + push</button></div>
+  <pre id="gitResult" class="k" style="white-space:pre-wrap"></pre>
+  <h3>Ollama KV cache (Glimmer speed/context)</h3>
+  <div class="k">Recommended Ollama server settings for a 24 GB card: flash attention on, 8-bit KV cache
+    (about half the context memory), one parallel slot. This app does not launch Ollama, so it cannot set
+    these or verify they are active: copy the PowerShell, run it, restart Ollama from the tray, then benchmark
+    f16 vs q8_0 (<span class="tag">bench_agent.py --kv f16</span> / <span class="tag">--kv q8_0</span>) before trusting it.</div>
+  <div class="row"><button class="b" onclick="kvCopy(this)">Copy PowerShell steps</button><span id="kvMsg" class="k"></span></div>
+  <pre id="kvSteps" class="k" style="white-space:pre-wrap"></pre>
+  <h3>DFlash-2 speculative decoding</h3>
+  <div class="k" id="dflashMsg">checking Ollama for speculative/drafter evidence…</div>
+  <pre id="dflashEv" class="k" style="white-space:pre-wrap"></pre>
+  <h3>Answer check (numbers/quotes vs sources read)</h3>
+  <div class="k" id="verifyMsg">checking…</div>
   <h3>Search index</h3><div id="sIndex" class="k"></div>
   <div class="row"><button class="b" onclick="post('/api/reindex',{pdfs:true}).then(status)">Read the library's PDFs into the index (slow, once)</button></div>
   <h3>Projects <span class="k">(the agent writes only inside the chosen project's folder)</span></h3><div id="sProj"></div>
@@ -364,11 +396,20 @@
 <script>
 const $ = id => document.getElementById(id), logw = $('logw'), log = $('log');
 const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-const S = Object.assign({model:'qwen3.8:27b', device:'auto', ctx:'auto', think:false, tools:true, claude:false, level:'standard', lang:'auto', approval:'manual', code:false, browser:false, skills:[]}, JSON.parse(localStorage.lrb || '{}'));
-if (!localStorage.lrbV2) { S.model = 'qwen3.8:27b'; localStorage.lrbV2 = 1; localStorage.lrb = JSON.stringify(S); }  // switch to Qwen 27B once
+const S = Object.assign({model:'muse-glimmer-1.5', device:'auto', ctx:'auto', think:false, tools:true, claude:false, level:'standard', lang:'auto', approval:'manual', code:false, browser:false, skills:[]}, JSON.parse(localStorage.lrb || '{}'));
+if (!localStorage.lrbV3) { S.model = 'muse-glimmer-1.5'; localStorage.lrbV3 = 1; localStorage.lrb = JSON.stringify(S); }  // switch to Muse Glimmer 1.5 once (the app falls back until it is installed)
 let history = [], busy = false, models = [];
 const save = () => { localStorage.lrb = JSON.stringify(S); foot(); };
-function foot() { const fm = $('fModel'); if (models.length) fm.innerHTML = models.map(m => `<option ${m===S.model?'selected':''}>${esc(m)}</option>`).join(''); else fm.innerHTML = `<option>${esc(S.model)}</option>`; $('fDev').value=S.device; $('fCtx').value=S.ctx; $('fThink').textContent=S.think?'on':'off'; $('fTools').textContent=S.tools?'on':'off'; $('fClaude').textContent=S.claude?'on':'off'; $('fLevel').value=S.level; $('fLang').value=S.lang||'auto'; $('fMode').value=S.approval; $('fCode').textContent=S.code?'on':'off'; $('fBrowser').textContent=S.browser?'on':'off'; $('fSkills').textContent=S.skills.length?'skills: '+S.skills.join(', '):''; }
+const MODEL_HINTS = {  // hints, not local benchmark scores: run bench_agent.py for those
+  'muse-glimmer-1.5': 'default · 30B dense, effort low-xhigh (xhigh is its own default; the app sends medium at standard) · Meta: INT4 about 2% below full precision, 1M context ceiling, 32K is the fast default',
+  'qwen3.8:27b': 'strong dense fallback · deep reading',
+  'qwen3-coder:30b': 'MoE coder, about 3B active: fast decode for coding/lean questions',
+  'qwen3:8b': 'small all-rounder · strong Mandarin/Cantonese',
+  'hermes3:8b': 'follows instructions/roles, good tool calls · no thinking mode',
+  'gemma4-12b': 'small watcher/critic model',
+};
+const modelHint = m => MODEL_HINTS[Object.keys(MODEL_HINTS).find(k => m.startsWith(k))] || '';
+function foot() { const fm = $('fModel'); if (models.length) fm.innerHTML = models.map(m => `<option ${m===S.model?'selected':''} title="${esc(modelHint(m))}">${esc(m)}</option>`).join(''); else fm.innerHTML = `<option>${esc(S.model)}</option>`; $('fDev').value=S.device; $('fCtx').value=S.ctx; $('fThink').textContent=S.think?'on':'off'; $('fTools').textContent=S.tools?'on':'off'; $('fClaude').textContent=S.claude?'on':'off'; $('fLevel').value=S.level; $('fLang').value=S.lang||'auto'; $('fMode').value=S.approval; $('fCode').textContent=S.code?'on':'off'; $('fBrowser').textContent=S.browser?'on':'off'; $('fSkills').textContent=S.skills.length?'skills: '+S.skills.join(', '):''; }
 async function post(url, body={}) { const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)}); return r.json(); }
 document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { document.querySelectorAll('#tabs button,.view').forEach(x => x.classList.remove('on')); b.classList.add('on'); $(b.dataset.v).classList.add('on'); if (b.dataset.v==='libView' && !$('libOut').dataset.done) lib(); if (b.dataset.v==='atlasView') cols(); ({agentView:agents, kgView:() => kgMode(), taskView:tLoad, ctxView:() => { ctxLoad(); pLoad(); }, goalView:gLoad, impView:impLoad})[b.dataset.v]?.(); });
 function say(html, cls='a') { const d = document.createElement('div'); d.className = cls; d.innerHTML = html; logw.appendChild(d); log.scrollTop = log.scrollHeight; return d; }
@@ -382,12 +423,41 @@ function updShow(r) {
   return r; }
 async function updCheck() { $('updMsg').textContent = 'checking…'; updShow(await post('/api/update/check', {})); }
 async function updApply() { $('updMsg').textContent = 'installing…'; const r = updShow(await post('/api/update/apply', {})); if (r.applied) setTimeout(() => location.reload(), 6000); }
+setTimeout(() => { const a = $('gitAuto'); if (a) a.checked = localStorage.lrbGitAuto === '1'; }, 500);
+async function shortcutCreate() { const m = $('shortcutMsg'); if (m) m.textContent = 'creating…';
+  const r = await post('/api/desktop_shortcut', {action: 'create'});
+  const msg = r.ok ? `Desktop button ready: ${r.path}` : ('Error: ' + (r.error || 'could not create the shortcut'));
+  if (m) m.textContent = msg; say(esc(msg), 'meta'); return r; }
+setTimeout(async () => {  // first-run prompt if the desktop button is missing (i031)
+  if (localStorage.lrbShortcutPrompt) return;
+  try { const r = await post('/api/desktop_shortcut', {action: 'status'});
+    if (r.supported && !r.exists) say(`SET UP: NO DESKTOP BUTTON YET. <button class="b" onclick="localStorage.lrbShortcutPrompt=1;shortcutCreate()">CREATE DESKTOP SHORTCUT</button> <button class="b" onclick="localStorage.lrbShortcutPrompt=1">Not now</button>`, 'meta');
+  } catch (e) {} }, 2500);
+async function gitPreview() { $('gitMsg').textContent = 'checking…'; $('gitResult').textContent = '';
+  const r = await post('/api/git/preview', {});
+  if (!r.ok) { $('gitMsg').textContent = r.error || 'preview failed'; $('gitConfirmRow').style.display = 'none'; return; }
+  $('gitMsg').textContent = `${r.branch} → ${r.upstream || 'origin/' + r.branch}` + (r.ahead ? ` · ${r.ahead} local commit(s) not pushed` : '');
+  const li = xs => xs.map(x => `<div>• ${esc(x)}</div>`).join('') || '<div>• none</div>';
+  $('gitPreview').innerHTML = `<b>Would commit (${r.include.length}):</b>${li(r.include)}`
+    + `<b>Excluded (${r.excluded.length}):</b>` + (r.excluded.map(x => `<div>• ${esc(x.path)} — ${esc(x.reason)}</div>`).join('') || '<div>• none</div>')
+    + (r.blocked.length ? `<b>Blocked:</b>` + r.blocked.map(x => `<div>• ${esc(x.path)} — ${esc(x.reason)}</div>`).join('') : '')
+    + (r.tracked_private.length ? `<b>Already tracked, matches a private pattern (not changed, not pushed by this button):</b>` + r.tracked_private.map(x => `<div>• ${esc(x.path)}</div>`).join('') : '')
+    + `<div>${esc(r.note)}</div>`;
+  $('gitConfirmRow').style.display = (!r.blocked.length && (r.include.length || r.ahead)) ? '' : 'none';
+  if (!r.include.length && !r.ahead) $('gitMsg').textContent += ' · nothing to commit or push';
+  const auto = $('gitAuto'); if (auto) auto.checked = localStorage.lrbGitAuto === '1';
+  if (auto && auto.checked && !r.blocked.length && (r.include.length || r.ahead)) { $('gitMsg').textContent += ' · unattended: clean preview, pushing without asking'; gitPublish(); } }
+async function gitPublish() { $('gitMsg').textContent = 'committing + pushing…';
+  const r = await post('/api/git/publish', {message: $('gitCommitMsg').value});
+  $('gitResult').textContent = r.ok ? (r.message || 'done') : ('Error: ' + (r.error || 'push failed'));
+  $('gitMsg').textContent = r.ok ? 'done' : 'failed — nothing was force-pushed';
+  if (r.ok) { $('gitConfirmRow').style.display = 'none'; gitPreview(); } }
 setTimeout(() => fetch('/api/update/status').then(r => r.json()).then(r => { updShow(r); if (r.behind) say(`An update is available (${r.behind} new commit${r.behind>1?'s':''}). Settings → Updates installs it.`, 'meta'); }).catch(() => {}), 4000);
 async function status() {
   let s; try { s = await (await fetch('/api/status')).json(); } catch (e) { $('hdr').textContent = 'app restarting…'; setTimeout(status, 5000); return; }
   models = s.models.map(m => m.name); if (models.length && !models.includes(S.model)) { S.model = models[0]; localStorage.lrb = JSON.stringify(S); } foot();
   $('hdr').textContent = s.ollama_error ? 'Ollama not reachable' : `${s.models.length} models · GPU free ${(s.free_gpu_mb/1024).toFixed(1)} GB` + (s.loaded.length ? ' · loaded: ' + s.loaded.map(m => m.name + (m.gpu?' (GPU)':' (CPU)')).join(', ') : '');
-  $('mOut').innerHTML = (s.ollama_error ? `<div class="err">${esc(s.ollama_error)}</div>` : '') + s.models.map(m => `<div class="card"><span class="ti">${esc(m.name)}</span> <span class="k">${m.gb} GB</span> ${s.loaded.find(x=>x.name===m.name) ? '<span class="tag">loaded</span>' : ''} <button class="b" style="float:right" onclick="S.model='${m.name}';save();say('model set to ${m.name}','meta')">Use</button></div>`).join('');
+  $('mOut').innerHTML = (s.ollama_error ? `<div class="err">${esc(s.ollama_error)}</div>` : '') + s.models.map(m => `<div class="card"><span class="ti">${esc(m.name)}</span> <span class="k">${m.gb} GB${modelHint(m.name) ? ' · ' + esc(modelHint(m.name)) : ''}</span> ${s.loaded.find(x=>x.name===m.name) ? '<span class="tag">loaded</span>' : ''} <button class="b" style="float:right" onclick="S.model='${m.name}';save();say('model set to ${m.name}','meta')">Use</button></div>`).join('');
   $('sIndex').textContent = s.index;
   $('sFolders').innerHTML = s.folders.map(f => `<div class="row"><span style="flex:1">${esc(f)}</span><button class="b" onclick='post("/api/folder",{remove:${JSON.stringify(f)}}).then(status)'>remove</button></div>`).join('') || '<div class="k">None yet.</div>';
   const m = s.mcp; $('sMcp').innerHTML = (m.connected.length ? 'Connected: ' + esc(m.connected.join(', ')) + ` · ${m.tools.length} tools` : 'None connected.') + Object.entries(m.errors).map(([k,v]) => `<div class="err">${esc(k)}: ${esc(v)}</div>`).join('');
@@ -398,7 +468,7 @@ const CMDS = {
   '/help': 'show commands', '/model': 'NAME  switch model (Tab completes)', '/models': 'list installed models', '/cpu': 'run on the CPU', '/gpu': 'run on the GPU', '/auto': 'GPU only if there is room',
   '/think': 'on|off  reasoning before answers', '/tools': 'on|off  let the model search and read', '/claude': 'on|off  allow hand-off to Claude Code', '/ctx': 'N  context length',
   '/library': 'QUERY  search the paper library', '/atlas': 'QUERY  search papers online with Paper Atlas', '/collections': 'Paper Atlas collections',
-  '/add': 'PATH  add a folder to search', '/run': 'HARNESS TASK  run a multi-step harness', '/skill': 'NAME  toggle an active skill', '/level': 'lean|standard|deep|exhaustive', '/mode': 'auto|manual', '/remember': 'TEXT  teach it something', '/timer': 'WHEN PROMPT  e.g. /timer in 2h summarise new papers', '/unload': 'free the GPU', '/clear': 'new conversation'
+  '/add': 'PATH  add a folder to search', '/run': 'HARNESS TASK  run a multi-step harness', '/skill': 'NAME  toggle an active skill', '/level': 'lean|standard|deep|exhaustive', '/mode': 'auto|manual', '/remember': 'TEXT  teach it something', '/timer': 'WHEN PROMPT  e.g. /timer in 2h summarise new papers', '/unload': 'free the GPU', '/restart': 'restart the app (loads edited code; waits for running chats)', '/clear': 'new conversation'
 };
 function cmd(line) {
   const [c, ...rest] = line.split(' '), arg = rest.join(' ').trim();
@@ -420,6 +490,7 @@ function cmd(line) {
     case '/remember': post('/api/memory', {text:arg}).then(() => say('remembered', 'meta')); break;
     case '/timer': { const m = arg.match(/^(in \S+|\d\d:\d\d|\S+T\S+)\s+(.*)$/); if (!m) { say('usage: /timer in 2h PROMPT', 'meta'); break; }
       post('/api/tasks/add', {title:m[2].slice(0,40), when:m[1], prompt:m[2], model:S.model, options:{level:S.level}}).then(r => say(r.error || 'scheduled for ' + r.due, 'meta')); break; }
+    case '/restart': say('restarting the app…', 'meta'); post('/api/restart').then(r => { if (r.deferred) say(r.deferred, 'meta'); setTimeout(() => location.reload(), 4000); }).catch(() => setTimeout(() => location.reload(), 4000)); break;
     case '/unload': post('/api/unload').then(() => { say('models unloaded', 'meta'); status(); }); break;
     case '/add': post('/api/folder', {add:arg}).then(r => { say(r.error ? `<span class="err">${esc(r.error)}</span>` : `added ${esc(arg)}; indexing`, 'meta'); status(); }); break;
     case '/library': fetch('/api/papers?q=' + encodeURIComponent(arg)).then(r => r.json()).then(ps => say(ps.slice(0,12).map(p => `[${p.id}] ${p.title} (${p.year||''})${p.pdf?' · pdf':''}`).join('\n') || 'no matches')); break;
@@ -488,13 +559,15 @@ const ICON = n => /search|discover|find|grep|atlas|lookup|query/.test(n) ? '⌕'
   : /map|graph/.test(n) ? '⋈' : /skill|memory|remember/.test(n) ? '✦' : '⚙';
 const MAINARG = a => { for (const k of ['query', 'path', 'file', 'id', 'paper', 'url', 'mode', 'focus', 'name', 'title', 'q', 'pattern', 'command', 'task', 'label'])
   if (a && typeof a[k] === 'string' && a[k]) return a[k] + (k === 'mode' && a.target ? ' ' + a.target : ''); const v = Object.values(a || {}).find(x => typeof x === 'string'); return v || ''; };
-const TURN_EVENTS = new Set(['info', 'stats', 'thinking', 'token', 'tool_call', 'tool_result', 'error', 'phase', 'reset_answer']);
+const TURN_EVENTS = new Set(['info', 'stats', 'thinking', 'token', 'tool_call', 'tool_result', 'error', 'phase', 'reset_answer', 'answer_check']);
+let CURRENT_TURN = null;  // i021: so an approval can relabel the footer status
 class Turn {
   constructor() { this.t0 = Date.now(); this.answer = null; this.raw = ''; this.all = ''; this.think = null; this.steps = null; this.pending = []; this.stats = []; this.nsteps = 0; this.label = 'Working';
     this.tick = setInterval(() => { $('fBusy').innerHTML = `<span class="work">✻ ${esc(this.label)}… ${fmtS(Date.now() - this.t0)}</span>`; }, 500); }
   ev(ev) { const f = this['on_' + ev.type]; if (f) f.call(this, ev); log.scrollTop = log.scrollHeight; }
   on_info(ev) { say(esc(ev.text), 'meta'); }
   on_stats(ev) { this.stats.push(ev.text); }
+  on_answer_check(ev) { this.answerCheck = ev; }
   on_thinking(ev) {
     if (!this.think) { this.closeAnswer(); const g = this.group(); const d = document.createElement('details'); d.className = 'th live'; d.open = true;
       d.innerHTML = '<summary><span class="lbl">Thinking</span></summary><div class="tb"></div>'; g.list.appendChild(d); d.g = g; d.t0 = Date.now(); d.body = d.lastChild; this.think = d; this.label = 'Thinking'; }
@@ -546,7 +619,7 @@ async function send(text, harness) {
   say(/^\|.*\|\s*$/m.test(text) ? md(text) : esc(text), 'u'); history.push({role:'user', content:text});
   const ctl = new AbortController(); const esc_ = e => { if (e.key==='Escape') ctl.abort(); }; document.addEventListener('keydown', esc_);
   window.stopChat = () => ctl.abort(); document.body.classList.add('busy');
-  const T = new Turn(); let stopped = false, lost = false;
+  const T = new Turn(); CURRENT_TURN = T; let stopped = false, lost = false;
   try {
     const res = harness ? await fetch('/api/harness', {method:'POST', signal:ctl.signal, headers:{'Content-Type':'application/json'}, body:JSON.stringify({harness, task:text, model:S.model, options:S})})
                         : await fetch('/api/chat', {method:'POST', signal:ctl.signal, headers:{'Content-Type':'application/json'}, body:JSON.stringify({model:S.model, messages:history, options:S, chat_id:cid})});
@@ -563,7 +636,7 @@ async function send(text, harness) {
     if (e.name === 'AbortError') { stopped = true; say('stopped', 'meta'); }
     else { say('Lost the connection to the app (it was restarted or closed). Your message is back in the input box: press Enter to send it again.', 'meta err'); if (!harness && !q.value) q.value = text; }
     history.pop(); }
-  T.end(stopped); document.removeEventListener('keydown', esc_); busy = false; $('fBusy').textContent = ''; document.body.classList.remove('busy'); window.stopChat = () => {}; status();
+  T.end(stopped); CURRENT_TURN = null; document.removeEventListener('keydown', esc_); busy = false; $('fBusy').textContent = ''; document.body.classList.remove('busy'); window.stopChat = () => {}; status();
   CUR_CHAT = null; q.placeholder = Q_PLACEHOLDER;
   if (QUEUE.length) {  // typed while the agent worked but not read in time: send them now (or give them back after a stop)
     const items = QUEUE; QUEUE = []; items.forEach(it => it.el.remove());
@@ -623,7 +696,7 @@ q.addEventListener('paste', e => {
 // ---- load the chosen model in the background so the first answer starts at once ----
 async function warm(m) {
   m = m || S.model; if (S.device === 'cpu' || busy || !m) return;
-  const r = await post('/api/warm', {model: m, ctx: S.ctx, device: S.device}).catch(() => ({}));
+  const r = await post('/api/warm', {model: m, ctx: S.ctx, device: S.device, level: S.level}).catch(() => ({}));  // warm at the level's context, so chat does not reload to grow it
   if (!r.ok) return;
   const tick = async () => {
     const s = await (await fetch('/api/warm?model=' + encodeURIComponent(m))).json().catch(() => ({}));
@@ -638,9 +711,20 @@ async function lib() {
   const qq = $('libQ').value.trim(); $('libOut').dataset.done = 1;
   const ps = await (await fetch('/api/papers' + (qq ? '?q=' + encodeURIComponent(qq) : ''))).json();
   $('libOut').innerHTML = ps.map(p => `<div class="card"><div class="ti">${esc(p.title)} <span class="k">${esc(p.year||'')}</span></div><div class="su">${esc(p.authors)} · <span class="tag">${esc(p.id)}</span></div><div class="su">${esc(p.summary)}</div>
-    <div class="row">${p.pdf ? `<button class="b" onclick="window.open('/api/pdf?id=${encodeURIComponent(p.id)}')">Open PDF</button>` : '<span class="k">no PDF</span>'}<button class="b" onclick='askAbout(${JSON.stringify(p.id)})'>Ask about it</button>${p.pdf ? `<button class="b" onclick='study(${JSON.stringify(p.id)})'>Bullet points</button><button class="b" onclick='teach(${JSON.stringify(p.id)})'>Teach me</button>` : ''}</div></div>`).join('') || 'No matches.';
+    <div class="row">${p.pdf ? `<button class="b" onclick="window.open('/api/pdf?id=${encodeURIComponent(p.id)}')">Open PDF</button>` : '<span class="k">no PDF</span>'}<button class="b" onclick='askAbout(${JSON.stringify(p.id)})'>Ask about it</button>${p.pdf ? `<button class="b" onclick='paperCheck(${JSON.stringify(p.id)}, this)'>Check summary</button><button class="b" onclick='study(${JSON.stringify(p.id)})'>Bullet points</button><button class="b" onclick='teach(${JSON.stringify(p.id)})'>Teach me</button>` : ''}</div></div>`).join('') || 'No matches.';
 }
 $('libQ').addEventListener('keydown', e => { if (e.key==='Enter') lib(); });
+async function paperCheck(id, btn) {  // i006: numbers/quotes in the summary vs the PDF text (counts, not a score)
+  btn.textContent = 'checking…';
+  const r = await (await fetch('/api/paper_check?id=' + encodeURIComponent(id))).json();
+  const d = document.createElement('div'); d.className = 'su';
+  if (r.error) d.innerHTML = '<span class="k">' + esc(r.error) + '</span>';
+  else { const miss = r.items.filter(i => !i.found).map(i => esc(i.text)).join(', ');
+    d.innerHTML = `<span class="tag">summary check: ${r.found}/${r.checked} numbers/quotes found in the PDF</span>` +
+      (miss ? ` <span class="k">not found: ${miss}</span>` : '') +
+      ' <span class="k">(counts only, not a faithfulness score)</span>'; }
+  btn.closest('.card').appendChild(d); btn.textContent = 'Check summary';
+}
 async function study(ref) {  // whole-source digest as bullet points; every page is read and the count is shown
   ref = (ref || '').trim(); if (!ref) return; $('stRef').value = ref; window.scrollTo(0, 0);
   $('stOut').innerHTML = '<div class="k">✻ reading the whole source…</div>';
@@ -707,6 +791,25 @@ async function dlShow() { let ds = [];
 dlShow();
 // ===== App improvement tab =====
 let IMP = {items: [], statuses: [], changes: []};
+async function kvLoad() { try { const r = await (await fetch('/api/ollama_env')).json();
+  $('kvSteps').textContent = r.powershell.join('\n') + '\n# then restart Ollama from the tray (quit + reopen), and restart this app';
+  const seen = Object.entries(r.bridge_seen).map(([k, v]) => k + '=' + (v ?? 'unset')).join(' · ');
+  $('kvMsg').textContent = 'this app sees: ' + seen + ' (not proof about the Ollama server)';
+} catch (e) { $('kvMsg').textContent = 'restart the app to load this section'; } }
+function kvCopy(btn) { navigator.clipboard.writeText($('kvSteps').textContent).then(() => btn.textContent = 'Copied'); }
+kvLoad();
+async function specLoad() {  // i018/i019 Settings surfaces: honest status, never claimed
+  try { const r = await (await fetch('/api/dflash?model=' + encodeURIComponent(S.model))).json();
+    $('dflashMsg').textContent = r.label + ' · checked ' + (r.checked || []).join(', ');
+    $('dflashEv').textContent = (r.evidence || []).join('\n') + (r.note ? '\n' + r.note : '');
+  } catch (e) { $('dflashMsg').textContent = 'restart the app to load this section'; }
+  try { const v = await (await fetch('/api/verify_stats')).json(), c = v.calibration;
+    $('verifyMsg').textContent = `labelled calibration: ${c.fp_items}/${c.fp_checked} correct items flagged `
+      + `(${(100 * c.fp_item_rate).toFixed(1)}% false positives), ${c.correct_rows_flagged}/${c.correct_rows} correct answers flagged, `
+      + `${c.wrong_rows_flagged}/${c.wrong_rows} wrong answers flagged`
+      + (v.log ? ` · live log: ${v.log.answers} answers, ${v.log.flagged}/${v.log.checked} items flagged, ${v.log.identifiers_excluded} identifiers excluded` : ' · no live log yet');
+  } catch (e) { $('verifyMsg').textContent = 'restart the app to load this section'; } }
+specLoad();
 async function impLoad() { IMP = await (await fetch('/api/improvements')).json(); impShow(); }
 function impShow() {
   $('impList').innerHTML = IMP.statuses.map(st => [st, IMP.items.filter(i => i.status === st)]).filter(([, xs]) => xs.length).map(([st, xs]) =>
@@ -726,9 +829,49 @@ async function impBuild(id) { const i = IMP.items.find(x => x.id === id);
   if (!S.code) { alert('Switch "code" on in the footer first: the improve-app harness edits the app\'s own files.'); return; }
   await impSet(id, {status: 'in progress'});
   document.querySelector('#tabs button').click(); say('harness improve-app', 'meta'); send(i.title + (i.detail ? '\n\n' + i.detail : ''), 'improve-app'); }
-function approveCard(ev) { const d = say(`<b style="color:var(--accent)">Approve ${esc(ev.kind)}?</b><pre>${esc(ev.text)}</pre><button class="b">Yes</button> <button class="b">No</button>`, 'ap');
-  const [y, n] = d.querySelectorAll('button'); const go = ok => { post('/api/approve', {id:ev.id, ok}); d.querySelectorAll('button').forEach(b => b.remove()); d.insertAdjacentHTML('beforeend', ok ? '<span class="k">approved</span>' : '<span class="k">declined</span>'); };
-  y.onclick = () => go(true); n.onclick = () => go(false); }
+// i021: approvals render in the sticky banner (visible from every tab) and are
+// reconciled by polling /api/approvals, so a missed chat event, a page reload, or
+// a job started elsewhere can no longer look like a hang. The footer status and
+// the tab title say the job is waiting, and each card shows its timeout.
+const AP_CARDS = new Map();  // approval id -> banner card element
+const AP_TITLE = document.title;
+function apRender(ev) {
+  if (AP_CARDS.has(ev.id)) return AP_CARDS.get(ev.id);
+  const d = document.createElement('div'); d.className = 'ap'; d.dataset.apId = ev.id;
+  const mins = Math.max(1, Math.round((ev.timeout_s || 1800) / 60));
+  d.innerHTML = `<b style="color:var(--accent)">⏸ Waiting for your approval: ${esc(ev.kind)}</b> `
+    + `<span class="k">the job is paused, not hung · declined automatically after ${mins} min without an answer · <span class="apWait"></span></span>`
+    + `<pre>${esc(ev.text)}</pre><button class="b">Yes, approve</button> <button class="b">No, decline</button>`;
+  const [y, n] = d.querySelectorAll('button');
+  const go = async ok => { y.disabled = n.disabled = true;
+    await post('/api/approve', {id: ev.id, ok});
+    say((ok ? 'approved' : 'declined') + ' (' + esc(ev.kind) + ')', 'meta');
+    if (CURRENT_TURN) CURRENT_TURN.label = 'Working';
+    apRemove(ev.id); };
+  y.onclick = () => go(true); n.onclick = () => go(false);
+  $('approveBanner').appendChild(d); AP_CARDS.set(ev.id, d); apSync();
+  return d; }
+function apRemove(id) { const d = AP_CARDS.get(id); if (d) d.remove(); AP_CARDS.delete(id); apSync(); }
+function apSync() {
+  const n = AP_CARDS.size;
+  $('approveBanner').classList.toggle('on', n > 0);
+  $('apBadge').textContent = n ? ` (${n} approval${n > 1 ? 's' : ''} waiting)` : '';
+  document.title = n ? `(${n}) approval waiting — Local Research Bridge` : AP_TITLE; }
+function approveCard(ev) {
+  say(`⏸ waiting for your approval (${esc(ev.kind)}): see the banner at the top — the job is paused, not hung`, 'meta');
+  if (CURRENT_TURN) CURRENT_TURN.label = 'Waiting for your approval';
+  apRender(ev); }
+async function apPoll() {
+  try { const r = await (await fetch('/api/approvals')).json();
+    const pending = new Map((r.approvals || []).map(a => [a.id, a]));
+    for (const a of pending.values()) {
+      const d = apRender(a);
+      const w = d.querySelector('.apWait');
+      if (w) w.textContent = 'waiting ' + fmtS((a.waiting_s || 0) * 1000) + ' so far'; }
+    for (const id of [...AP_CARDS.keys()]) if (!pending.has(id)) apRemove(id);
+    if (pending.size && CURRENT_TURN) CURRENT_TURN.label = 'Waiting for your approval';
+  } catch (e) { /* app restarting: keep cards, retry next poll */ } }
+apPoll(); setInterval(apPoll, 3000);
 function feedback(question) { const d = say('<span>👍 good</span><span>👎 wrong</span><span class="k">(feedback with a comment is remembered)</span>', 'fb');
   const [u, w] = d.querySelectorAll('span'); const send_ = rating => { d.innerHTML = `<input type="text" style="width:70%" placeholder="${rating==='up' ? 'what was good (optional, remembered)' : 'what was wrong / what to do instead (remembered)'}"> <button class="b">send</button>`;
     d.querySelector('button').onclick = () => { const comment = d.querySelector('input').value;

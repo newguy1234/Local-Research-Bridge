@@ -6,19 +6,28 @@ It runs on **Windows and macOS** (and Linux) from the same code; CI tests every 
 
 ## Install and start
 
+**WINDOWS QUICK START — SET UP:** download/unzip this folder anywhere, then double-click
+**`SET UP - CLICK ME FIRST.cmd`** once. It checks for Python, builds `.venv`, installs the
+packages, puts a **Local Research Bridge** button on your Desktop (and in the Start Menu), and
+starts the app. From then on, just double-click the Desktop button — it starts the server if
+needed and brings the window to the front if the app is already running. No admin rights needed;
+run setup again any time to repair, or use Settings → *CREATE DESKTOP SHORTCUT* in the app.
+
 | | Windows | macOS |
 |---|---|---|
 | Needs | [Ollama](https://ollama.com), Python 3.11+, Edge (built in) | [Ollama](https://ollama.com), Python 3.11+ |
-| First start | double-click `Local Research Bridge.vbs` (runs `setup.cmd`, builds `.venv`) | `./start-mac.command` (double-click in Finder; builds `.venv`) |
-| Desktop app | the `.vbs` file or a shortcut to it | `./make-mac-app.sh` → **Local Research Bridge** in `~/Applications` (Dock/Spotlight) |
+| First start | double-click `SET UP - CLICK ME FIRST.cmd` (builds `.venv`, creates the Desktop button, starts the app) | `./start-mac.command` (double-click in Finder; builds `.venv`) |
+| Desktop app | the **Local Research Bridge** Desktop/Start Menu button setup creates | `./make-mac-app.sh` → **Local Research Bridge** in `~/Applications` (Dock/Spotlight) |
 | Shell for commands | PowerShell | bash |
 | Python in envs | `.venv\Scripts\python.exe` | `.venv/bin/python` |
 | Goal notifications | tray balloon | Notification Center |
 | Keep awake during goals | yes | `caffeinate` |
 | Timers wake the PC | Task Scheduler | only while the app runs |
 
-Then pull a model in the **Models** tab (on 16 GB, `qwen3:8b`; `hermes3:8b` is the alternative). If the chosen model is
-missing the app falls back to an installed one and says so.
+Then pull a model in the **Models** tab. The default is `muse-glimmer-1.5` (19 GB, needs Ollama 0.40.25+ and a
+24 GB GPU; see `GLIMMER_1_5.md` for effort levels, context sizing and Ollama server settings). On 16 GB use
+`qwen3:8b` (`hermes3:8b` is the alternative). If the chosen model is missing the app falls back to an installed
+one and says so.
 
 - **Update:** Settings → Updates → *Check* / *Update and restart* (fast-forward from GitHub, reinstalls packages if needed). No manual `git pull`.
 - **Stop:** close the window; the server keeps running for timers and goals. Quit it from Settings, or end `pythonw.exe` (Windows) / `python app.py` (macOS).

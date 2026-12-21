@@ -79,8 +79,8 @@ def load_source(ref, resolve_pdf=None):
 def _ask(app, model, prompt, ctx=8192, max_tokens=1400):
     est = getattr(app, "text_tokens", lambda s: len(s) / 3.2)
     prompt = goal_recovery.fit_prompt(prompt, ctx - max_tokens - 300, est)
-    req = {"model": model, "messages": [{"role": "user", "content": prompt}], "stream": False, "format": "json", "think": False,
-           "keep_alive": "30m", "options": {"num_ctx": ctx, "num_predict": max_tokens, "temperature": 0.1}}
+    req = {"model": model, "messages": [{"role": "user", "content": prompt}], "stream": False, "format": "json",
+           "think": "low" if str(model).partition(":")[0].lower() == "muse-glimmer-1.5" else False, "keep_alive": "2h", "options": {"num_ctx": ctx, "num_predict": max_tokens, "temperature": 0.1}}
     for attempt in range(2):
         try:
             r = json.loads(urllib.request.urlopen(urllib.request.Request(app.OLLAMA + "/api/chat", json.dumps(req).encode(),

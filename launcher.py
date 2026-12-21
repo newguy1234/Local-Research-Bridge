@@ -13,6 +13,14 @@ import platform_util as plat
 HERE = Path(__file__).resolve().parent
 URL = f"http://127.0.0.1:{os.environ.get('BRIDGE_PORT', '8790')}"
 
+# i031: launching the app (re)creates the Desktop button if it is missing, so
+# setup never leaves the user without a way back in. Best-effort, never blocks.
+try:
+    import desktop_shortcut
+    desktop_shortcut.ensure()
+except Exception:
+    pass
+
 
 def up():
     try:
@@ -40,6 +48,21 @@ if not up():
         time.sleep(0.5)
 if "--headless" in sys.argv:
     sys.exit(0)
+
+# Single instance (i031): double-clicking the desktop button again brings the
+# existing window to the front instead of opening a second one. The server
+# start above is already port-checked, so no second server either way.
+_mutex = None
+try:
+    _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "LocalResearchBridge.Launcher")
+    if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        hwnd = ctypes.windll.user32.FindWindowW(None, "Local Research Bridge")
+        if hwnd:
+            ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            ctypes.windll.user32.SetForegroundWindow(hwnd)
+        sys.exit(0)
+except Exception:
+    pass  # non-Windows / no ctypes.windll: fall through and open normally
 
 try:  # own taskbar entry and icon instead of python's
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LocalResearchBridge.App")

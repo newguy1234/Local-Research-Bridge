@@ -55,7 +55,7 @@ def parse_when(when):
     return datetime.fromisoformat(when)
 
 
-def add(title, when, prompt="", harness="", model="qwen3.8:27b", repeat_minutes=0, device="auto",
+def add(title, when, prompt="", harness="", model="muse-glimmer-1.5", repeat_minutes=0, device="auto",
         min_gpu_mb=0, gpu_wait_min=120, if_no_gpu="cpu", stop_after=False, unload_others=True, options=None):
     t = {"id": uuid.uuid4().hex[:8], "title": title, "due": parse_when(when).isoformat(timespec="seconds"),
          "prompt": prompt, "harness": harness, "model": model, "repeat_minutes": int(repeat_minutes or 0),
@@ -234,7 +234,7 @@ def run_tool(name, a, opts=None):
         inherit = {k: opts[k] for k in ("level", "code", "approval", "project", "skills", "tools", "browser") if k in opts}
         if inherit.get("code"):
             inherit["approval"] = "auto"  # nobody is there to click Yes; deletes, pushes and resets are still refused
-        t = add(a["title"], a.get("when") or "now", a["prompt"], a.get("harness", ""), a.get("model") or opts.get("model") or "qwen3.8:27b",
+        t = add(a["title"], a.get("when") or "now", a["prompt"], a.get("harness", ""), a.get("model") or opts.get("model") or "muse-glimmer-1.5",
                 a.get("repeat_minutes", 0), min_gpu_mb=a.get("min_gpu_mb", 0), stop_after=a.get("stop_after", False),
                 options=inherit)
         return {"scheduled": t["id"], "due": t["due"]}

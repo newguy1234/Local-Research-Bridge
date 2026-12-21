@@ -90,8 +90,9 @@ def _ensure_index():
 def ask_local_model(a):
     model = a.get("model") or app.DEFAULT_MODEL
     gpu = app.place(model, "auto", 8192)
-    req = {"model": model, "messages": [{"role": "user", "content": a["prompt"]}], "stream": False, "think": bool(a.get("think")),
-           "keep_alive": "5m", "options": {"num_ctx": 8192, "num_predict": int(a.get("max_tokens") or 1500), **({} if gpu else {"num_gpu": 0})}}
+    think = ("medium" if a.get("think") else "low") if app.is_glimmer(model) else bool(a.get("think"))
+    req = {"model": model, "messages": [{"role": "user", "content": a["prompt"]}], "stream": False, "think": think,
+           "keep_alive": app.keep_alive(), "options": {"num_ctx": 32768 if app.is_glimmer(model) else 8192, "num_predict": int(a.get("max_tokens") or 1500), **app.glimmer_sampling(model), **({} if gpu else {"num_gpu": 0})}}
     try:
         r = json.load(urllib.request.urlopen(urllib.request.Request(app.OLLAMA + "/api/chat", json.dumps(req).encode(),
                                                                     {"Content-Type": "application/json"}), timeout=900))

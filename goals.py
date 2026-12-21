@@ -51,6 +51,7 @@ LAST = {}  # goal id -> text of goal.json as the app last wrote it (anything els
 PHASE = {}  # goal id -> the node of the workflow graph it is in now
 _lock = threading.RLock()
 ACTIVE_STATES = ("planning", "running", "waiting_job")
+APP = None  # set by Runner: lets a worker tool unload its own model before a training job starts (i030)
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -588,6 +589,70 @@ def note_best(gid, jid, j, tail):
         save(g)
 
 
+# ------------------------------------------------------------------ i030 GPU training handoff
+# Peter (2026-12-21): "if glimmer wants to train a larger model it can pause itself and a smaller model can start it".
+# start_job+wait_job already unloaded the worker, but only AFTER the job had started (training could OOM beside
+# Glimmer, and rounds 16-24 wasted themselves on wrong-interpreter smoke runs). request_gpu_training is atomic:
+# preflight the exact interpreter -> checkpoint -> unload worker -> verify VRAM -> small overseer starts/monitors
+# the job -> worker resumes with the result, even on crash (state persisted in goal.json gpu_handoff).
+DESTRUCTIVE = re.compile(r"(?i)\b(remove-item|rm\s+-rf|del\s+/[sq]|format\s|git\s+(push|reset\s+--hard|clean)|shutdown|stop-computer|taskkill|stop-process)\b")
+
+def training_command_error(cmd):
+    """Refuse destructive / held-out / submission commands before anything is unloaded or started."""
+    if not str(cmd or "").strip():
+        return "Refused: empty training command."
+    if DESTRUCTIVE.search(cmd):
+        return "Refused: destructive command; a GPU handoff never deletes, pushes, resets or kills processes."
+    if re.search(r"goal_system\.py\b[^;|&]*--final", cmd):
+        return "Refused: the app runs `--final` itself; train/CV only, held-out is judged by the checks."
+    if re.search(r"(?i)\bkaggle\s+competitions\s+submit\b", cmd):
+        return "Refused: no competition submission without Peter's explicit go-ahead."
+    return ""
+
+def python_exe_from_command(cmd, project=""):
+    """The exact interpreter a command names (quoted paths with spaces included), else ''."""
+    m = re.search(r'"([^"]*python(?:\.exe)?)"', cmd) or re.search(r"'([^']*python(?:\.exe)?)'", cmd) \
+        or re.search(r"((?:[\w.\-]+[\\/])+[\w.\-]*python(?:\.exe)?)", cmd)
+    if not m:
+        return ""
+    exe = m.group(1)
+    if project and not os.path.isabs(exe):
+        exe = str(Path(project) / exe)
+    return exe
+
+def preflight_training(cmd, project="", imports=("numpy",), runner=None):
+    """Fail fast (critic r20/r22): the documented interpreter must exist and import before the worker unloads.
+    Returns (ok, message). runner(exe, code)->(rc, out) is injectable for tests."""
+    exe = python_exe_from_command(cmd, project)
+    if not exe:
+        return True, "preflight: no explicit python interpreter in command; relying on the goal environment"
+    if not Path(exe).exists():
+        return False, f"Refused before unloading: interpreter not found: {exe}. Use the exact quoted path from the script docstring."
+    mods = [m for m in (imports or []) if re.fullmatch(r"[\w.]+", str(m))]
+    if not mods:
+        return True, f"preflight: interpreter exists: {exe}"
+    code = "; ".join(f"import {m}" for m in mods) + "; print('PREFLIGHT OK')"
+    if runner is None:
+        def runner(e, c):
+            r = subprocess.run([e, "-c", c], capture_output=True, text=True, timeout=180,
+                               cwd=project or None, creationflags=CREATE_NO_WINDOW)
+            return r.returncode, (r.stdout or "") + (r.stderr or "")
+    try:
+        rc, out = runner(exe, code)
+    except Exception as e:
+        return False, f"Refused before unloading: preflight of {exe} failed to run: {type(e).__name__}: {e}"
+    if rc != 0 or "PREFLIGHT OK" not in out:
+        tail = " | ".join(out.strip().splitlines()[-3:])
+        return False, f"Refused before unloading: {exe} cannot import {', '.join(mods)} (exit {rc}): {tail}"
+    return True, f"preflight OK: {exe} imports {', '.join(mods)}"
+
+def empty_report_error(report, tool_calls, diffs):
+    """Critic r23: a round with no tool calls and no code change is a plan, not evidence; block its submission
+    as progress (the critic already flags it; this names it in the journal deterministically)."""
+    if not tool_calls and not diffs:
+        return "empty round: 0 tool calls and 0 code changes; a plan/mock output is not evidence"
+    return ""
+
 TOOLS = [
     {"type": "function", "function": {"name": "method_card", "description": "REQUIRED before you change the goal's model file. Write the design of ONE method, from a paper or a knowledge-tree node (PaperCoder-style plan + logic design). The app stores it and adds it to the knowledge tree.",
      "parameters": {"type": "object", "properties": {
@@ -607,6 +672,8 @@ TOOLS = [
      "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "PowerShell command, e.g. python train.py --epochs 1"}, "name": {"type": "string", "description": "short name, letters/digits"}}, "required": ["command"]}}},
     {"type": "function", "function": {"name": "job_status", "description": "Is a background job still running? Its state, exit code if finished, and the end of its log.",
      "parameters": {"type": "object", "properties": {"job": {"type": "string"}}, "required": ["job"]}}},
+    {"type": "function", "function": {"name": "request_gpu_training", "description": "Train a LARGER model that needs the GPU: pause yourself atomically. The app preflights the exact interpreter (imports), checkpoints the goal, unloads your model and verifies VRAM is freed, then the small overseer model (CPU) starts and monitors the training job; you resume automatically with its exit code and log tail, even if it crashes. Use this instead of start_job+wait_job for GPU training (reader/encoder/LoRA). Command runs in the project folder; no destructive commands, no --final, no submission.",
+     "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "training command with the exact quoted interpreter path, e.g. & \"C:\\...\\.venv-train\\Scripts\\python.exe\" src/train_reader.py"}, "name": {"type": "string", "description": "short job name"}, "reason": {"type": "string", "description": "why this training, what it should prove, keep/drop rule fixed before the run"}, "expected_vram_mb": {"type": "integer", "description": "VRAM the training needs, MB"}, "timeout_minutes": {"type": "integer", "description": "max wait before the overseer wakes you (default 240)"}, "imports": {"type": "array", "items": {"type": "string"}, "description": "modules the interpreter must import in preflight (default [numpy])"}}, "required": ["command", "reason"]}}},
     {"type": "function", "function": {"name": "wait_job", "description": "End this round and wait until the job finishes or max_minutes pass. Your model is unloaded so the job has the GPU; a small model watches the log. The next round gets the log.",
      "parameters": {"type": "object", "properties": {"job": {"type": "string"}, "max_minutes": {"type": "integer"}}, "required": ["job"]}}},
     {"type": "function", "function": {"name": "delete_file", "description": "Delete a file or folder inside the project. It is moved to this goal's trash (the user can restore it), never erased. Protected files cannot be deleted.",
@@ -637,6 +704,67 @@ def run_tool(name, a, opts, needs_ok=None):
         shutil.move(str(p), str(dest))
         journal(gid, f"- **deleted** `{p.relative_to(root)}` (in the goal's trash: {dest})")
         return f"Moved {p.relative_to(root)} to the goal's trash ({dest}); the user can restore it."
+    if name == "request_gpu_training":
+        cmd, reason = a.get("command", ""), str(a.get("reason") or "").strip()
+        err = training_command_error(cmd)
+        if err:
+            return err
+        if not reason:
+            return "Refused: give a reason with the keep/drop rule fixed before the run."
+        ok, why = guard.command_ok(cmd)
+        if not ok:
+            return "Refused: " + why
+        if needs_ok and needs_ok(dict(opts, approval="auto"), "command", cmd):
+            return "Refused: the command deletes, pushes, resets or forces, or names a path outside the project; goal runs never do that."
+        busy = [k for k in live_jobs(gid)]
+        if busy:
+            return f"Refused: job {busy[0]} is still running; one GPU job at a time."
+        project = guard.project_folder(g["project"]) or ""
+        ok, msg = preflight_training(cmd, project, ["numpy"] if a.get("imports") is None else a["imports"])
+        if not ok:
+            journal(gid, f"- **GPU handoff refused at preflight**: {msg}")
+            return msg
+        # checkpoint + persist handoff BEFORE unloading, so a bridge restart recovers into wait/resume
+        with _lock:
+            g = load(gid)
+            g["gpu_handoff"] = {"state": "paused_for_training", "reason": reason[:1000], "command": cmd,
+                                "expected_vram_mb": int(a.get("expected_vram_mb") or 0),
+                                "worker_model": g["model"], "overseer_model": g.get("overseer_model") or "rules only",
+                                "requested": datetime.now().isoformat(timespec="seconds"), "preflight": msg,
+                                "timeout_minutes": int(a.get("timeout_minutes") or 240)}
+            save(g)
+        journal(gid, f"- **GPU handoff (i030)**: {g['model']} pauses itself to train a larger model. Reason: {reason[:400]} "
+                     f"({msg}; overseer {g.get('overseer_model') or 'rules only'} on CPU starts/monitors the job)")
+        if APP is not None:  # unload BEFORE the job starts: training never OOMs beside the worker
+            try:
+                APP.unload_all()
+            except Exception as e:
+                journal(gid, f"- GPU handoff: unload failed ({type(e).__name__}); starting anyway, overseer watches for OOM")
+            free = None
+            try:
+                free = int(APP.free_gpu_mb())
+            except Exception:
+                pass
+            with _lock:
+                g = load(gid)
+                g["gpu_handoff"]["vram_free_mb_after_unload"] = free
+                save(g)
+            journal(gid, f"- GPU handoff: worker unloaded, VRAM free {free} MB" if free is not None else "- GPU handoff: worker unload requested (VRAM unverified)")
+        out = run_tool("start_job", {"command": cmd, "name": a.get("name") or "gpu_train"}, opts, needs_ok)
+        if out.startswith("Refused") or " started " not in out:
+            with _lock:
+                g = load(gid)
+                g.get("gpu_handoff", {}).update(state="failed_to_start", error=out[:500])
+                save(g)
+            return out + " (worker was unloaded for the handoff and will reload on your next step)"
+        jid = out.split()[1]
+        with _lock:
+            g = load(gid)
+            g["gpu_handoff"].update(job=jid, state="training")
+            g["waiting"] = {"job": jid, "until": (datetime.now() + timedelta(minutes=int(a.get("timeout_minutes") or 240))).isoformat(timespec="seconds"),
+                            "handoff": True}
+            save(g)
+        raise Halt("wait_job")  # round ends cleanly; wait() oversees, then after_round resumes the worker
     if name == "start_job":
         cmd = a["command"]
         ok, why = guard.command_ok(cmd)
@@ -778,6 +906,8 @@ class Runner:
     """Runs one goal at a time (one GPU) and resumes active goals after a restart."""
 
     def __init__(self, app):
+        global APP
+        APP = app
         self.app = app
         self.current = None
         threading.Thread(target=self.heartbeat, daemon=True).start()
@@ -804,10 +934,10 @@ class Runner:
             if not loaded:
                 a.unload_all()
         est = getattr(a, "text_tokens", lambda s: len(s) / 3.2)
-        prompt = recovery.fit_prompt(prompt, ctx - max_tokens - est(system or "") - 300, est)  # never let Ollama cut the brief
+        prompt = recovery.fit_prompt(prompt, int((ctx - max_tokens - est(system or "") - 300) * 0.9), est)  # i029 safety margin
         msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
         req = {"model": model, "messages": msgs, "stream": False, "format": "json",
-               "keep_alive": os.environ.get("BRIDGE_KEEP_ALIVE", "30m"), "think": False,
+               "keep_alive": os.environ.get("BRIDGE_KEEP_ALIVE", "2h"), "think": "low" if str(model).partition(":")[0].lower() == "muse-glimmer-1.5" else False,
                "options": {"num_ctx": ctx, "num_predict": max_tokens, "temperature": 0.2, **({"num_gpu": 0} if cpu else {})}}
         if model in getattr(a, "NO_THINK", set()):
             req.pop("think")
@@ -884,8 +1014,10 @@ Return JSON: {{"groups": [[indices of points that say the same thing], ...]}} wi
                 "_goal": gid, "preload": True, "cmd_cap_s": cmd_cap_s, "all_tools": True,
                 "role_system": role_prompt(g, "lit_reviewer" if (g.get("lit_need") or g.get("lit_due")) else "worker")
                 + ("\n\n" + role_prompt(g, "worker") if (g.get("lit_need") or g.get("lit_due")) else "")}
-        if recovery.ctx_scale(g) < 1:  # after context/memory errors: a smaller, fixed context instead of the same failing request
-            opts["ctx"] = max(recovery.CTX_FLOOR, int(16384 * recovery.ctx_scale(g)))
+        if recovery.ctx_scale(g) < 1:  # i029: shrink the PROMPT with the context; never below 16384, where
+            # system+tools+brief alone overflow and each halving made round 6 fail harder (ctx_scale 0.125)
+            opts["ctx"] = max(16384, int(65536 * recovery.ctx_scale(g)))
+            prompt = recovery.fit_prompt(prompt, int(opts["ctx"] * 0.45), lambda s: len(s) / 3.2)
         workbench.OFFLINE = bool(g.get("offline"))
         if g.get("offline"):
             opts["offline"] = True
@@ -1314,7 +1446,7 @@ Return JSON: {{"checks": [{{"id": "C1", "pass": true or false, "evidence": "exac
         left = ((datetime.fromisoformat(g["deadline"]) - datetime.now()).total_seconds() / 60) if g.get("deadline") else 10**6
         checks = "\n".join(f"- [{'PASSES' if c['status'] == 'met' else 'open'}] {c['id']}: {c['text']} — the app runs `{c['verify']}`; passes if {c['pass_if']}" for c in g["checks"])
         tried = "\n".join(f"- r{x['r']} [{x['verdict'].upper()}] {x['what']}" + (f" -> {x['result']}" if x.get("result") else "")
-                           for x in g.get("tried", [])[-40:]) or "(nothing yet)"
+                           for x in g.get("tried", [])[-15:]) or "(nothing yet)"
         playbook = "\n".join(f"{i + 1}. {x}" for i, x in enumerate(g.get("playbook") or [])) or "(empty: the critic starts it)"
         try:
             import kg as _kg
@@ -1361,9 +1493,9 @@ CHECKS (the goal is won when the app's own run of every check passes):
 PROTECTED (read-only; changes are undone and the round does not count): {', '.join(g['protect']) or '(none)'}
 
 PLAN: {' | '.join(g['plan'][:8])}
-WHAT EARLIER ROUNDS ESTABLISHED: {' '.join(g['notes'][-12:]) or '(nothing yet)'}
+WHAT EARLIER ROUNDS ESTABLISHED: {' '.join(n[:500] for n in g['notes'][-6:]) or '(nothing yet)'}
 CRITIC'S OBJECTIONS FROM THE LAST ROUND (answer each: fix it, or show output proving it wrong):
-{chr(10).join('- ' + o for o in g['objections']) or '(none)'}
+{chr(10).join('- ' + o[:600] for o in g['objections'][:6]) or '(none)'}
 {('NEW INSTRUCTIONS FROM THE USER (these come first):' + chr(10) + chr(10).join('- ' + x for x in inbox)) if inbox else ''}
 {('STANDING INSTRUCTIONS (the latest from the user or Claude; they come before the plan and the objections until done):' + chr(10) + chr(10).join('- ' + x for x in g.get('directives', []) if x not in inbox)) if [x for x in g.get('directives', []) if x not in inbox] else ''}
 {('RESULT OF THE JOB YOU WAITED FOR:' + chr(10) + job_result) if job_result else ''}
@@ -1384,7 +1516,7 @@ PLAYBOOK FOR THIS GOAL (evolving: the critic edits it each round from what worke
 {playbook}
 
 KNOWLEDGE TREE (field > subfield > method/claim/paper > our measured results; kg_tree to see more, kg_add with parent= to grow it):
-{ktree}
+{ktree[:6000]}
 
 ALREADY TRIED (never repeat one of these, and never repeat its mistake; change something real such as the model, features,
 data or inputs, or build on a win; say in your report how this round differs):
@@ -1416,7 +1548,9 @@ Rules:
   create variants with new names (x_simple.py, x_final.py, ...) and never write files in the format the checks read
   except through it.
 - "Ready to run" is not progress: run it (small/fast settings first). Training, big evaluations, anything over ~5 minutes
-  or needing the GPU: start_job, then wait_job.
+  or needing the GPU: request_gpu_training (you pause/unload yourself, the small overseer starts and monitors
+  the training, you resume with its result) — never train beside your own loaded model, and never loop on
+  cheap single-family variants when reader/pool scale is the known lever.
 - You have about {int(min(g['round_minutes'], left))} minutes. End with a short report: what you did, the commands you ran,
   what their outputs showed, and what is still failing."""
         ev = []
@@ -1440,7 +1574,7 @@ Rules:
             if e["type"] == "tool_call":
                 evidence.append(f"CALL {e.get('name')} {json.dumps(e.get('args'), ensure_ascii=False)[:300]}")
             elif e["type"] == "tool_result" and e.get("name") not in ("retrieved sources (lean)", "diff"):
-                evidence.append(f"OUTPUT of {e.get('name')}:\n{e.get('text', '')[:2000]}")
+                evidence.append(f"OUTPUT of {e.get('name')}:\n{e.get('text', '')[:1200]}")  # i029
         new_files_txt = ""
         for key in new_locked:
             p = Path(guard.project_folder(g["project"])) / key
@@ -1448,7 +1582,7 @@ Rules:
                 new_files_txt += f"\n--- {key} (written by the worker, now locked; check it evaluates honestly) ---\n{p.read_text(encoding='utf-8', errors='replace')[:4000]}"
         cm = critic_for(g)
         cctx = int(g.get("stuck_critic_ctx") or 0) if cm != g["critic_model"] else 0
-        budget = max(9000, min(90000, int((cctx or min(CRITIC_CTX, self.app.max_fit_ctx(cm))) * 2.2) - 20000))  # chars of the round the critic sees
+        budget = max(9000, int(min(90000, int((cctx or min(CRITIC_CTX, self.app.max_fit_ctx(cm))) * 2.2) - 20000) * recovery.ctx_scale(g)))  # i029: critic budget shrinks with recovery scale
         cprompt = f"""You are the CRITIC in a debate with the worker about a long project. Be skeptical and specific.
 
 GOAL: {g['goal']}
@@ -1604,17 +1738,20 @@ Return JSON:
             for k, v in eff["waste"].items():
                 fr[k] = fr.get(k, 0) + v
             sug = g.setdefault("app_suggestions", [])
+            _decided_keys = {suggestion_key(x.get("text", "")) for x in g.get("suggestion_log") or []}
             for k, v in fr.items():  # a waste type seen 5+ times across rounds is worth an app fix
-                if v >= 5 and not any(s.startswith(k + ":") for s in sug):
+                if v >= 5 and f"friction:{k}" not in _decided_keys and not any(s.startswith(k + ":") for s in sug):
                     sug.append(f"{k}: {v} times so far (since round {r})")
             af = str(c.get("app_friction") or "").strip()
-            decided = {str(x.get("text", ""))[:60] for x in g.get("suggestion_log") or []}
-            sug = [s for s in sug if s[:60] not in decided]
-            if af and af.lower() not in ("none", "n/a") and af not in sug and f"critic r{r}: {af[:200]}"[:60] not in decided:
+            decided = {suggestion_key(x.get("text", "")) for x in g.get("suggestion_log") or []}
+            sug = filter_decided_suggestions(sug, g.get("suggestion_log"))
+            if af and af.lower() not in ("none", "n/a") and af not in sug and suggestion_key(f"critic r{r}: {af[:200]}") not in decided:
                 sug.append(f"critic r{r}: {af[:200]}")
             g["app_suggestions"] = sug[-12:]
             g["round"] = r + 1
-            g["last_round"] = {"round": r, "report": report[-3000:], "critic": c, "passed": passed, "failed": failed, "flags": flags,
+            _tails = finished_job_tails(ev)
+            _report = report if (not _tails or _tails[-200:] in report) else report + "\n\nFinished background job log tail:\n" + _tails
+            g["last_round"] = {"round": r, "report": _report[-5000:], "critic": c, "passed": passed, "failed": failed, "flags": flags,
                                "restored": restored, "new_locked": new_locked, "calls": sum(e["type"] == "tool_call" for e in ev)}
             g["history"] = (g.get("history", []) + [{"round": r, "t": datetime.now().isoformat(timespec="minutes"), "model": g["model"],
                                                      "progress": progress, "suspect": suspect, "passed": [x for x, _ in passed],
@@ -1622,6 +1759,10 @@ Return JSON:
                                                      "job": "waited for job" in report, "eff": eff}])[-300:]
             save(g)
         e_ = efficiency(ev)
+        _empty = empty_report_error(report, sum(e["type"] == "tool_call" for e in ev),
+                                    [e for e in ev if e["type"] == "tool_result" and e.get("name") == "diff"])
+        if _empty:
+            journal(gid, f"- **{_empty}** (accepted efficiency suggestion, critic r23)")
         journal(gid, f"## Round {r} · {datetime.now():%Y-%m-%d %H:%M}\n\n**Worker** ({g['model']}, {sum(e['type'] == 'tool_call' for e in ev)} tool calls):\n\n{report[-2500:].strip()}\n\n"
                 + f"**Efficiency:** {e_['calls']} calls, {e_['wasted']} wasted ({', '.join(f'{k} {v}' for k, v in e_['waste'].items()) or 'none'}); "
                   f"{e_['model_min']} min thinking, {e_['tool_min']} min in tools\n\n"
@@ -1752,6 +1893,9 @@ Return JSON: {{"recurrence": "...", "count": "2|3|4|unknown", "attempts": [{{"hy
             g["status"] = "waiting_job"
             save(g)
         over = g.get("overseer_model") or ""
+        if w.get("handoff"):
+            LIVE[gid] = [{"type": "info", "text": f"paused for GPU training: job {w['job']} · {g['model']} asleep · "
+                                                  f"{over or 'rules'} oversees on CPU"}]
         journal(gid, f"- waiting for job **{w['job']}** (until {w['until'][11:16]} at most); {g['model']} unloaded so the job has the GPU; "
                      f"watching: rules{' + ' + over + ' on the CPU' if over else ''}")
         self.app.unload_all()
@@ -1776,8 +1920,23 @@ Return JSON: {{"recurrence": "...", "count": "2|3|4|unknown", "attempts": [{{"hy
                 why = f"the job finished (exit code {j.get('exit')})"
                 break
             if datetime.now() >= datetime.fromisoformat(w["until"]) or (g.get("deadline") and datetime.now() >= datetime.fromisoformat(g["deadline"])):
-                why = "the wait time is over (the job is still running)"
-                break
+                # i029 (critic r2-r5): a wait expiring is not a verdict. If the log grew in the last
+                # 10 minutes the job is alive: auto-poll in 30-min extensions (max 8) instead of
+                # waking the worker to guess; the final job_result always carries tail + exit/traceback.
+                size_now = Path(j["log"]).stat().st_size if Path(j["log"]).exists() else 0
+                if size_now != last_size:
+                    last_size, still_since = size_now, time.time()
+                ext = int(w.get("extensions") or 0)
+                if time.time() - still_since < 600 and ext < 8 and not (g.get("deadline") and datetime.now() >= datetime.fromisoformat(g["deadline"])):
+                    w = dict(w, until=(datetime.now() + timedelta(minutes=30)).isoformat(timespec="seconds"), extensions=ext + 1)
+                    with _lock:
+                        gg = load(gid)
+                        gg["waiting"] = w
+                        save(gg)
+                    journal(gid, f"- wait for job **{w['job']}** expired but its log is still growing; auto-extended 30 min ({ext + 1}/8)")
+                else:
+                    why = "the wait time is over (the job is still running)"
+                    break
             size = Path(j["log"]).stat().st_size if Path(j["log"]).exists() else 0
             if size != last_size:
                 last_size, still_since = size, time.time()
@@ -1827,8 +1986,15 @@ Return JSON: {{"status": "healthy" | "problem", "note": "one line on what the lo
             g = load(gid)
             g["jobs"][w["job"]] = j
             g["waiting"] = None  # if woken while the job still runs, the worker decides what to do (it can wait again)
-            g["job_result"] = (f"job {w['job']}: {j.get('status')}" + (f", exit code {j.get('exit')}" if j.get("exit") else ", still running")
-                               + f"\nwhy you were woken: {why}" + ("\noverseer notes:\n" + "\n".join(notes[-8:]) if notes else "") + f"\nlog end:\n{tail[-3000:]}")
+            tb = [x for x in clean_log(tail).splitlines() if re.search(r"Error|Exception|Traceback", x)][-3:]
+            g["job_result"] = (f"job {w['job']}: {j.get('status')}" + (f", exit code {j.get('exit')}" if j.get("exit") else ", still running (no exit code yet)")
+                               + (f"\nlast error lines: {' | '.join(x.strip()[:200] for x in tb)}" if tb else "")
+                               + f"\nwhy you were woken: {why}" + ("\noverseer notes:\n" + "\n".join(notes[-8:]) if notes else "") + f"\nlog end:\n{clean_log(tail)[-6000:]}")
+            if g.get("gpu_handoff", {}).get("state") == "training":
+                g["gpu_handoff"].update(state="resumed", resumed=datetime.now().isoformat(timespec="seconds"),
+                                        job_status=j.get("status"), job_exit=j.get("exit"))
+                g["job_result"] = (f"GPU HANDOFF RESULT (you paused yourself; the small overseer ran the training):\n"
+                                   + g["job_result"])
             g["status"] = "running"
             save(g)
         journal(gid, f"- woke {g['model']}: {why}" + ("\n" + "\n".join(f"  - {n}" for n in notes[-6:]) if notes else ""))
@@ -2168,6 +2334,32 @@ WASTE = [  # (signature in a tool result, what it costs) -- counted per round; r
     (r"is not recognized as the name of a cmdlet", "bash command in PowerShell"), (r"^Refused", "refused command"),
     (r"No such file|cannot find (the )?path|No PDF at", "wrong path"), (r"Traceback|Error:|exit code [1-9]", "error"),
     (r"timed out|Timeout", "timeout")]
+
+
+def suggestion_key(text):
+    """Stable identity for a suggestion: friction counters ('error: 27 times...') keep one key
+    however the count/round changes, so a decided counter is never suggested again."""
+    t = str(text or "").strip()
+    m = re.match(r"^([a-z][a-z ]+): \d+ times so far", t)
+    return ("friction:" + m.group(1)) if m else t[:60]
+
+
+def filter_decided_suggestions(sug, log):
+    decided = {suggestion_key(x.get("text", "")) for x in log or [] if isinstance(x, dict)}
+    return [s for s in sug if suggestion_key(s) not in decided]
+
+
+def finished_job_tails(ev, limit=2000):
+    """Log tails of finished background jobs in this round's events (critic r25), so an
+    exit-code-only round is visible in the stored report without extra polling."""
+    out = []
+    for e in ev or []:
+        name = str(e.get("name") or "")
+        if e.get("type") == "tool_result" and (name == "job log" or name.startswith("job ")):
+            txt = str(e.get("text") or e.get("result") or "").strip()
+            if txt:
+                out.append(f"[{name}]\n{txt[-limit:]}")
+    return "\n\n".join(out)
 
 
 def efficiency(ev):

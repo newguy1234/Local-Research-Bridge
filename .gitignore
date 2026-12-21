@@ -1,16 +1,40 @@
+# Local Research Bridge: app code is public, your text is not.
+# Conversations, chats, papers, memory, knowledge graph, goals, private
+# filters and every other piece of personal text live in data/ (and the
+# search index in index/) and must NEVER be committed or pushed.
+data/
+index/
+conversations/
+chats/
+papers/
+*.pdf
+private_filters*
+# Local config that may hold keys, and secrets generally
+mcp_servers.json
+.env
+.env.*
+*secret*
+*credential*
+*.pem
+*.key
+*.p12
+id_rsa*
+# Backups, logs, environments, caches, browser profile
+*.bak-*
+*.bak
+*.log
+bridge_*.log
 .venv/
+venv/
 __pycache__/
-bridge.log
+*.pyc
+browser_profile/
 data/browser_profile/
 data/backups/
-index/
 data/webview/
 data/overnight/*.ndjson
 data/tmp*/
-bridge_*.log
 data/agent_output/
 data/goals/
 data/terminal/
-# your own data (chats, memory, knowledge graph, goals, private filters) never goes public
-data/
 ollama.log
