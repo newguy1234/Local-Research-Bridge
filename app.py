@@ -1603,12 +1603,20 @@ def truncation_hint(name, args, total, budget):
 
 
 def truncate_tool_result(name, args, res, budget):
-    """Tool result capped at budget chars for the prompt, with a paging hint inside the cap."""
+    """Tool result capped at budget chars for the prompt, with a paging hint inside the cap.
+    Command/job output keeps its TAIL (critic r33-r36): the verdict lines (SMOKE PASS,
+    DONE, traceback) are at the end, and truncation never cuts mid-line."""
     res = str(res)
     if len(res) <= budget:
         return res
     hint = truncation_hint(name, args, len(res), budget)
-    return res[:max(0, budget - len(hint))] + hint
+    room = max(0, budget - len(hint))
+    if name in ("run_command", "start_job", "wait_job", "terminal", "python", "smoke_test"):
+        tail = res[-room:] if room else ""
+        if "\n" in tail:
+            tail = tail.split("\n", 1)[1]  # drop the partial first line
+        return "[... earlier output truncated; last lines follow ...]\n" + tail + hint
+    return res[:room] + hint
 
 
 _TOOL_ERR = re.compile(r"(invalid arguments|valid JSON|parse .*call|function_calls wrapper|"

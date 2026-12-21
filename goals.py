@@ -2374,8 +2374,11 @@ def finished_job_tails(ev, limit=2000):
         name = str(e.get("name") or "")
         if e.get("type") == "tool_result" and (name == "job log" or name.startswith("job ")):
             txt = str(e.get("text") or e.get("result") or "").strip()
-            if txt:
-                out.append(f"[{name}]\n{txt[-limit:]}")
+            if txt:  # last 50 lines, line-aligned, never an empty/mid-line block (critic r36)
+                tail = "\n".join(txt.splitlines()[-50:])[-limit:]
+                if "\n" in tail and len(txt) > limit:
+                    tail = tail.split("\n", 1)[1]
+                out.append(f"[{name}]\n{tail}")
     return "\n\n".join(out)
 
 
