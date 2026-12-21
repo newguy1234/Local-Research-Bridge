@@ -51,6 +51,19 @@ LAST = {}  # goal id -> text of goal.json as the app last wrote it (anything els
 PHASE = {}  # goal id -> the node of the workflow graph it is in now
 _lock = threading.RLock()
 ACTIVE_STATES = ("planning", "running", "waiting_job")
+
+
+def model_switch_allowed(g):
+    """Worker drift is opt-in only. Peter chose Glimmer as the goal worker; the
+    no-progress introspection used to reassign g["model"] to the next alternate
+    (Glimmer -> qwen3.8:27b after round 29, 2026-12-21) and switch-when-stuck
+    could hand a round to Qwen mid-round, so the header showed Qwen loaded
+    while the goal still said Glimmer. Set allow_model_switch on the goal or
+    BRIDGE_GOAL_MODEL_SWITCH=1 to restore the old takeover behaviour."""
+    return bool((g or {}).get("allow_model_switch")
+                or os.environ.get("BRIDGE_GOAL_MODEL_SWITCH") == "1")
+
+
 APP = None  # set by Runner: lets a worker tool unload its own model before a training job starts (i030)
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -1012,6 +1025,7 @@ Return JSON: {{"groups": [[indices of points that say the same thing], ...]}} wi
         opts = {"code": True, "tools": True, "approval": "auto", "unattended": True, "project": g["project"], "level": "standard",
                 "think": False, "max_minutes": max_minutes, "max_steps": max_steps, "switch_after_min": max(5, max_minutes / 2),
                 "_goal": gid, "preload": True, "cmd_cap_s": cmd_cap_s, "all_tools": True,
+                "switch": model_switch_allowed(g),  # pin the chosen worker (Glimmer) unless drift opted in
                 "role_system": role_prompt(g, "lit_reviewer" if (g.get("lit_need") or g.get("lit_due")) else "worker")
                 + ("\n\n" + role_prompt(g, "worker") if (g.get("lit_need") or g.get("lit_due")) else "")}
         if recovery.ctx_scale(g) < 1:  # i029: shrink the PROMPT with the context; never below 16384, where
@@ -1862,7 +1876,10 @@ Return JSON: {{"recurrence": "...", "count": "2|3|4|unknown", "attempts": [{{"hy
             g["objections"] = ([f"STOP repeating: {v.get('recurrence', 'the same failure')} (seen {v.get('count', '?')} times). Root: {v.get('root', '?')}; do the opposite: {v.get('opposite', '?')}."]
                                + [f"{k}: {r}" for k, r in rules.items() if r][:7] + [f"Stop this plan when: {v.get('stop', '')}"])
             g["notes"] = (g["notes"] + [f"(introspection after round {g['round'] - 1}) root {v.get('root')} -> {v.get('opposite')}: {v.get('strategy', '')}"])[-24:]
-            if n % 4 == 0:
+            if n % 4 == 0 and not model_switch_allowed(g):
+                journal(gid, f"**{n} rounds without progress: keeping {g['model']} as worker "
+                             f"(model switch is opt-in: allow_model_switch / BRIDGE_GOAL_MODEL_SWITCH=1).**")
+            elif n % 4 == 0:
                 crit = [m for m in (g.get("critic_model"), g.get("overseer_model")) if m]  # the worker is never its own critic
                 nxt = self.app.next_model(g["model"], g["tried_models"] + crit, {}) if hasattr(self.app, "next_model") else None
                 if not nxt and hasattr(self.app, "next_model"):

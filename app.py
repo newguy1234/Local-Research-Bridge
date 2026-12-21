@@ -42,6 +42,7 @@ import platform_util as plat
 import desktop_shortcut
 import updater
 import git_publish
+import knowledge_growth
 import study
 import web
 from urllib.parse import parse_qs, urlparse
@@ -441,6 +442,26 @@ def _weights(name):
     """Same weights, different tag (qwen3.8:27b and qwen3.8:27b-mtp-q4_K_M) count as one model."""
     fam, _, tag = name.partition(":")
     return fam + ":" + (tag or "latest").split("-")[0]
+
+
+def active_goal_workers():
+    """Workers of goals that own the GPU right now (planning/running/waiting/queued)."""
+    try:
+        return [g for g in goals.listing()
+                if g.get("status") in goals.ACTIVE_STATES + ("queued",) and g.get("model")]
+    except Exception:
+        return []
+
+
+def warm_blocked_by_goal(model):
+    """Chat warm-up must not evict the goal worker: page-load warm() loads the
+    persisted chat model and _warm unloads ours to make room, so a stale chat
+    selection (qwen3.8:27b) could replace Glimmer in the header mid-goal.
+    Returns the blocking goal listing entry, or None."""
+    for g in active_goal_workers():
+        if _weights(g["model"]) != _weights(model or ""):
+            return g
+    return None
 
 
 def next_model(current, tried, opts):
@@ -1700,6 +1721,7 @@ def dflash_status(model=None, fetch=None, log_text=None):
                 {"Content-Type": "application/json"}), timeout=15).read())
     checked, evidence, errors = [], [], []
     runtime, bundled = [], []
+    api_counters = {}
     try:
         version = fetch("/api/version")
         checked.append("/api/version")
@@ -1718,6 +1740,7 @@ def dflash_status(model=None, fetch=None, log_text=None):
                 evidence.append(f"loaded: {m.get('name')} context {m.get('context_length')} "
                                 f"size_vram {m.get('size_vram')}")
                 runtime += _spec_snippets(m, "ps.")
+                api_counters.update(dflash_counters(m))
     except Exception as e:
         errors.append(f"/api/ps {type(e).__name__}")
     try:
@@ -1727,12 +1750,16 @@ def dflash_status(model=None, fetch=None, log_text=None):
         if details:
             evidence.append("details: " + ", ".join(f"{k}={v}" for k, v in
                             list(details.items())[:6] if not isinstance(v, (dict, list))))
+        api_counters.update(dflash_counters(show))
         bundled += _spec_snippets({k: show.get(k) for k in
                                    ("details", "model_info", "parameters", "template",
                                     "capabilities") if k in show}, "show.")  # not license: Apache says "acceptance"
     except Exception as e:
         errors.append(f"/api/show {type(e).__name__}")
     log_snippet, log_rate = dflash_log_evidence(log_text)
+    counters = dflash_counters(log_text=log_text) if log_text else {}
+    if not counters and log_snippet:  # counters from the same log line evidence used
+        counters = dflash_counters(log_text=log_snippet)
     if log_snippet:
         checked.append("ollama server.log")
         evidence.append("ollama server.log: " + log_snippet +
@@ -1752,13 +1779,152 @@ def dflash_status(model=None, fetch=None, log_text=None):
         label = "DFlash-2: not verified (no speculative/drafter evidence in Ollama API)"
     out = {"model": model, "status": status, "verified_active": verified, "label": label,
            "evidence": evidence[:12], "checked": checked, "errors": errors,
-           "acceptance_rate": log_rate,
+           "acceptance_rate": counters.get("acceptance_rate", log_rate),
+           "counters": {**api_counters, **counters},
+           "accepted_per_step": counters.get("accepted_per_step"),
            "note": "Decode tok/s alone does not prove speculative decoding; only a "
                    "runtime speculative/drafter/acceptance field from Ollama counts "
                    "as verified. Check Ollama's server log for draft/speculative "
                    "lines for a second source."}
     DFLASH_CACHE[model] = out
     return out
+
+
+# ---- i025/i026/i028: measurement/logging only (no behaviour change) ----
+def dflash_counters(obj=None, log_text=None):
+    """i025: speculative counters if Ollama exposes them. Parses llama.cpp
+    server.log statistics (#calls/#gen drafts/#acc drafts) and numeric
+    draft/speculative/acceptance fields in ps/show/generate payloads.
+    Returns {} when nothing is exposed; tok/s is never a counter."""
+    out = {}
+    if log_text:
+        hits = [ln for ln in str(log_text).splitlines()
+                if "draft-dflash" in ln and "#acc drafts" in ln]
+        if hits:
+            last = hits[-1]
+            for key, pat in (("calls", r"#calls\s*=\s*(\d+)"),
+                             ("drafts_generated", r"#gen drafts\s*=\s*(\d+)"),
+                             ("drafts_accepted", r"#acc drafts\s*=\s*(\d+)"),
+                             ("tokens_generated", r"#gen tokens\s*=\s*(\d+)"),
+                             ("tokens_accepted", r"#acc tokens\s*=\s*(\d+)")):
+                m = re.search(pat, last)
+                if m:
+                    out[key] = int(m.group(1))
+            out["source"] = "ollama server.log"
+    def walk(o, path=""):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                kl = str(k).lower()
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and \
+                        re.search(r"draft|speculat|accept", kl):
+                    out.setdefault(path + str(k), v)
+                walk(v, path + str(k) + ".")
+        elif isinstance(o, list):
+            for i, v in enumerate(o[:20]):
+                walk(v, f"{path}[{i}].")
+    if obj is not None:
+        walk(obj)
+        if out and "source" not in out:
+            out["source"] = "ollama api"
+    gen, acc = out.get("drafts_generated"), out.get("drafts_accepted")
+    if gen:
+        out["acceptance_rate"] = round(acc / gen, 4) if acc is not None else None
+    if out.get("calls") and acc is not None:
+        out["accepted_per_step"] = round(acc / out["calls"], 3)
+    if out.get("tokens_generated") and out.get("tokens_accepted") is not None:
+        out["token_acceptance_rate"] = round(
+            out["tokens_accepted"] / out["tokens_generated"], 4)
+    return out
+
+
+def prefix_reuse_summary(steps):
+    """i028: cache-hit proxy from per-step prefix hashes (i020). steps are
+    dicts with prefix_hash/prefix_changed/cache_proxy/ttft_s. Reuse = a step
+    whose hash+model state matched the previous step. Measurement only."""
+    steps = [s for s in (steps or []) if s.get("prefix_hash")]
+    n = len(steps)
+    reused = sum(1 for s in steps[1:] if not s.get("prefix_changed"))
+    def mean(xs):
+        xs = [x for x in xs if isinstance(x, (int, float))]
+        return round(sum(xs) / len(xs), 4) if xs else None
+    return {"steps": n, "distinct_prefixes": len({s["prefix_hash"] for s in steps}),
+            "prefix_changes": sum(1 for s in steps if s.get("prefix_changed")),
+            "reuse_steps": reused,
+            "reuse_rate": round(reused / (n - 1), 4) if n > 1 else None,
+            "cache_proxy_mean": mean([s.get("cache_proxy") for s in steps]),
+            "ttft_reused_mean_s": mean([s.get("ttft_s") for s in steps[1:]
+                                        if not s.get("prefix_changed")]),
+            "ttft_changed_mean_s": mean([s.get("ttft_s") for s in steps
+                                         if s.get("prefix_changed")])}
+
+
+def question_last_ok(msgs):
+    """i028 invariant (SnapKV observation window): system first and only
+    first, and the turn's last pre-agent message is the user's question."""
+    msgs = list(msgs or [])
+    if not msgs or msgs[0].get("role") != "system":
+        return False
+    if any(m.get("role") == "system" for m in msgs[1:]):
+        return False
+    return msgs[-1].get("role") == "user"
+
+
+def _effort_log_path(opts=None):
+    p = (opts or {}).get("effort_log") or os.environ.get("BRIDGE_EFFORT_LOG") \
+        or str(HERE / "data" / "effort_log.jsonl")
+    return None if str(p) in ("0", "off", "") else Path(p)
+
+
+def record_effort(event, opts=None):
+    """i026 logging only: counts/labels, never prompt or answer text.
+    Opt out BRIDGE_EFFORT_LOG=off. Best-effort; never breaks a chat."""
+    try:
+        path = _effort_log_path(opts)
+        if not path:
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
+        row = {"at": datetime.now().isoformat(timespec="seconds")}
+        for k in ("event", "model", "level", "effort", "base_effort", "step",
+                  "failures", "why", "answer_checked", "answer_flagged",
+                  "prefix_hash", "prefix_changed", "cache_proxy", "ttft_s",
+                  "question_last"):
+            if event.get(k) is not None:
+                row[k] = event[k]
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
+        return True
+    except Exception:
+        return False
+
+
+def effort_stats(opts=None):
+    """i026/i028 aggregate over the effort log (Settings/API surface)."""
+    path = _effort_log_path(opts)
+    rows = []
+    if path and path.exists():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[-5000:]:
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                pass
+    def counts(key):
+        out = {}
+        for r in rows:
+            if r.get(key) is not None:
+                out[str(r[key])] = out.get(str(r[key]), 0) + 1
+        return out
+    steps = [r for r in rows if r.get("event") == "step"]
+    return {"events": len(rows), "by_event": counts("event"),
+            "by_level": counts("level"), "by_effort": counts("effort"),
+            "step_downs": sum(1 for r in rows if r.get("event") == "step_down"),
+            "step_down_reasons": counts("why"),
+            "answer_flagged_total": sum(r.get("answer_flagged", 0) for r in rows),
+            "prefix_reuse": prefix_reuse_summary(steps),
+            "question_last_rate": (round(sum(1 for r in steps if r.get("question_last"))
+                                         / len(steps), 4) if steps else None),
+            "path": str(path) if path else None,
+            "note": "Logging only (i026): routing behaviour is unchanged; "
+                    "decisions are recorded so a future router can be judged."}
 
 
 def build_system(opts, sk, level):
@@ -2247,6 +2413,7 @@ def chat(body, emit):
     read_attempts, think_only, effort_dropped = 0, 0, False  # i017 caps; i013 step-down once
     phash = prefix_hash(msgs[0]["content"], tools)  # i016: static-prefix hash for the stats line
     prev_prefix, prefix_changes = None, 0  # i020: recomputed every step below
+    prefix_steps, q_last = [], question_last_ok(msgs)  # i028 measurement only
     # Fluid step budget: keep going while the model makes progress; a high ceiling per level is only a safety net.
     # Stops early on loops (the same call repeated) or runs of failing calls, then asks for the final answer.
     ceiling = int(opts.get("max_steps") or {"lean": 2, "standard": 40, "deep": 80, "exhaustive": 150}.get(opts.get("level") or "standard", 40))
@@ -2270,6 +2437,9 @@ def chat(body, emit):
             return False
         emit({"type": "info", "text": f"repeated failure ({why}): stepping reasoning effort "
                                       f"{think} -> {new} before any model switch"})
+        record_effort({"event": "step_down", "model": model, "level": level_name,
+                       "effort": new, "base_effort": think,
+                       "failures": failures, "why": why}, opts)  # i026 logging only
         think, effort_dropped = new, True
         return True
     step = -1
@@ -2391,13 +2561,41 @@ def chat(body, emit):
                 ttft = (t_first - t_req) if t_first else 0.0
                 think_tok = int(d.get("thinking_eval_count") or d.get("thinking_count") or text_tokens("x" * think_chars))
                 cache_proxy = max(0.0, 1 - pe / est_prompt) if est_prompt and pe and pe < est_prompt else 0.0
+                gen_counters = dflash_counters(d)  # i025: counters in generate payload, if any
+                if gen_counters:
+                    DFLASH_CACHE.setdefault(model, {}).update(
+                        {"counters": gen_counters,
+                         "acceptance_rate": gen_counters.get("acceptance_rate"),
+                         "accepted_per_step": gen_counters.get("accepted_per_step")})
+                dfl = DFLASH_CACHE.get(model) or {}
+                prefix_steps.append({"prefix_hash": step_phash,
+                                     "prefix_changed": prefix_changed,
+                                     "cache_proxy": round(cache_proxy, 4),
+                                     "ttft_s": round(ttft, 3)})
+                reuse = prefix_reuse_summary(prefix_steps)  # i028
+                record_effort({"event": "step", "model": model, "level": level_name,
+                               "effort": step_think, "base_effort": think, "step": step,
+                               "failures": fails, "prefix_hash": step_phash,
+                               "prefix_changed": prefix_changed,
+                               "cache_proxy": round(cache_proxy, 4),
+                               "ttft_s": round(ttft, 3), "question_last": q_last}, opts)
                 emit({"type": "stats", "model": model, "ttft_s": round(ttft, 2), "thinking_tokens": think_tok,
                       "prompt_tokens": pe, "prompt_rate": round(pe / pd, 1) if pd else 0,
                       "cache_proxy": round(cache_proxy, 2), "step_wall_s": round(time.time() - t_req, 2),
                       "tool_wall_s": round(tool_wall, 2), "prefix_hash": step_phash,
                       "prefix_changed": prefix_changed, "prefix_changes": prefix_changes,
-                      "step": step, "dflash_status": (DFLASH_CACHE.get(model) or {}).get(
-                          "status", "unknown"), "context": ctx,
+                      "step": step, "dflash_status": dfl.get("status", "unknown"),
+                      "dflash_counters": dfl.get("counters") or {},
+                      "dflash_acceptance_rate": dfl.get("acceptance_rate"),
+                      "dflash_accepted_per_step": dfl.get("accepted_per_step"),
+                      "effort": step_think, "base_effort": think, "level": level_name,
+                      "failures": fails, "question_last": q_last,
+                      "prefix_reuse_rate": reuse["reuse_rate"],
+                      "prefix_distinct": reuse["distinct_prefixes"],
+                      "cache_proxy_mean": reuse["cache_proxy_mean"],
+                      "ttft_reused_mean_s": reuse["ttft_reused_mean_s"],
+                      "ttft_changed_mean_s": reuse["ttft_changed_mean_s"],
+                      "context": ctx,
                       "eval_tokens": d.get("eval_count", 0),
                       "decode_rate": round(d.get("eval_count", 0) / max(d.get("eval_duration", 1) / 1e9, 1e-9), 1),
                       "load_s": round(ld, 2), "total_s": round(d.get("total_duration", 0) / 1e9, 2),
@@ -2531,6 +2729,10 @@ def chat(body, emit):
             ver = verify_answer(final, "\n".join(source_texts + [last_user]), opts) if source_texts else None
             if ver:
                 record_verify(ver, opts, model, level_name)  # i019: counts only, JSONL
+                record_effort({"event": "answer_check", "model": model,
+                               "level": level_name, "effort": think,
+                               "answer_checked": ver["checked"],
+                               "answer_flagged": ver["not_found"]}, opts)  # i026 signal
                 emit({"type": "answer_check", "checked": ver["checked"], "found": ver["found"],
                       "not_found": ver["not_found"],
                       "excluded_identifiers": ver.get("excluded_identifiers", 0),
@@ -2722,6 +2924,8 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, dflash_status(q.get("model") or DEFAULT_MODEL))
         if u.path == "/api/verify_stats":  # i019: calibration FP rate + live log
             return self.send(200, verify_stats())
+        if u.path == "/api/effort_stats":  # i026/i028: routing + prefix-reuse logging aggregate
+            return self.send(200, effort_stats())
         if u.path == "/api/paper_check":  # i006: summary numbers/quotes vs the PDF text
             r = store.records.get(q.get("id", ""))
             if not r:
@@ -2771,6 +2975,8 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, kg.outline(q.get("q", "")))
         if u.path == "/api/kg":
             return self.send(200, kg.graph(int(q.get("limit", 300)), q.get("q", "")) | {"stats": kg.stats()})
+        if u.path == "/api/knowledge_growth":
+            return self.send(200, knowledge_growth.status())
         if u.path == "/api/tasks":
             return self.send(200, {"tasks": tasks.listing(), "running": worker.running if worker else None})
         if u.path == "/api/goals":
@@ -2827,6 +3033,8 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 models, loaded, err = [], [], f"Ollama not reachable at {OLLAMA}: {e}"
             return self.send(200, {"models": models, "loaded": loaded, "ollama_error": err, "free_gpu_mb": free_gpu_mb(),
+                                   "active_goals": [{"id": g["id"], "status": g["status"], "round": g["round"],
+                                                     "model": g["model"]} for g in active_goal_workers()],
                                    "approvals": pending_approvals(),
                                    "procs": procs, "browser_open": browser._state["page"] is not None,
                                    "folders": store.folders, "index": STATE["index"], "mcp": hub.status(),
@@ -2846,6 +3054,10 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"ok": False, "reason": "that chat is not running"})
         if self.path == "/api/warm":
             m = body.get("model") or ""
+            blocker = warm_blocked_by_goal(m) if m else None
+            if blocker:
+                WARM[m] = f"not loaded: goal round {blocker['round']} is using {blocker['model']}"
+                return self.send(200, {"ok": False, "reason": WARM[m]})
             if not m or ACTIVE["n"] or body.get("device") == "cpu" or WARM.get(m) == "loading":
                 return self.send(200, {"ok": False})
             WARM[m] = "loading"  # at once, so a question sent right away waits for this load instead of starting another
@@ -3217,6 +3429,7 @@ def main():
     if os.environ.get("BRIDGE_NO_GOALS") != "1":
         goal_runner = goals.Runner(sys.modules[__name__])
     threading.Thread(target=lambda: desktop_shortcut.ensure(), daemon=True).start()  # i031 desktop button
+    threading.Thread(target=lambda: knowledge_growth.bootstrap(), daemon=True).start()  # i033 seed tree
     threading.Thread(target=start_mcp, daemon=True).start()
     threading.Thread(target=build_index, daemon=True).start()
     threading.Thread(target=hub.start, daemon=True).start()

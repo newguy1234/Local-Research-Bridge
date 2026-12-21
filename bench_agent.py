@@ -98,7 +98,13 @@ def ask(q, port, opts, timeout=1500):
                 stats.append({k: ev.get(k) for k in ("model", "ttft_s", "thinking_tokens", "prompt_tokens",
                                                      "prompt_rate", "cache_proxy", "step_wall_s", "tool_wall_s",
                                                      "prefix_hash", "prefix_changed", "prefix_changes",
-                                                     "step", "dflash_status", "context", "eval_tokens",
+                                                     "step", "dflash_status", "dflash_counters",
+                                                     "dflash_acceptance_rate", "dflash_accepted_per_step",
+                                                     "effort", "base_effort", "level", "failures",
+                                                     "question_last", "prefix_reuse_rate",
+                                                     "prefix_distinct", "cache_proxy_mean",
+                                                     "ttft_reused_mean_s", "ttft_changed_mean_s",
+                                                     "context", "eval_tokens",
                                                      "decode_rate", "load_s", "total_s", "text")})
             elif t == "answer_check":  # i019: structured i014 outcome for this row
                 answer_check = {k: ev.get(k) for k in ("checked", "found", "not_found",
@@ -113,10 +119,23 @@ def ask(q, port, opts, timeout=1500):
     stuck = any(k in " ".join(info) for k in ("watchdog", "time budget", "going in circles", "bench timeout", "no new information"))
     secs = round(time.time() - t0, 1)
     hashes = [s.get("prefix_hash") for s in stats if s.get("prefix_hash")]
+    reused = sum(1 for s in stats[1:] if s.get("prefix_hash") and not s.get("prefix_changed"))
+    prefix_reuse = {"steps": len(hashes), "distinct_prefixes": len(set(hashes)),
+                    "reuse_steps": reused,
+                    "reuse_rate": round(reused / (len(hashes) - 1), 4) if len(hashes) > 1 else None,
+                    "cache_proxy_mean": (round(sum(s["cache_proxy"] for s in stats
+                                                   if isinstance(s.get("cache_proxy"), (int, float)))
+                                               / max(1, sum(1 for s in stats
+                                                            if isinstance(s.get("cache_proxy"), (int, float)))), 4)
+                                         if stats else None),
+                    "question_last": stats[-1].get("question_last") if stats else None}
     return {"answer": answer.strip(), "seconds": secs, "over_60s": secs > 60, "ttft_s": ttft,
             "tool_calls": calls, "tool_names": tool_names, "stats": stats, "stuck": stuck,
             "answer_check": answer_check, "prefix_hashes": hashes,
             "prefix_changes": sum(1 for s in stats if s.get("prefix_changed")),
+            "prefix_reuse": prefix_reuse,
+            "dflash_counters": next((s.get("dflash_counters") for s in reversed(stats)
+                                     if s.get("dflash_counters")), {}),
             "monitor": [i for i in info if i.startswith("monitors")], "errors": [i for i in info if "error" in i.lower()][:3]}
 
 
@@ -221,6 +240,10 @@ def run(label, port=8790, opts=None):
          "stuck": sum(r["stuck"] for r in rows),
          "verify": verify_summary(rows),
          "prefix_changes": sum(r.get("prefix_changes", 0) for r in rows),
+         "prefix_reuse_rate": (round(sum((r.get("prefix_reuse") or {}).get("reuse_steps", 0)
+                                         for r in rows)
+                                     / max(1, sum(max(0, (r.get("prefix_reuse") or {}).get("steps", 0) - 1)
+                                                  for r in rows)), 4) if rows else None),
          "decode_median": sorted(s["decode_rate"] for r in rows for s in r["stats"]
                                   if s.get("decode_rate"))[len([1 for r in rows for s in r["stats"]
                                   if s.get("decode_rate")]) // 2] if any(

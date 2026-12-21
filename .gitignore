@@ -38,3 +38,7 @@ data/agent_output/
 data/goals/
 data/terminal/
 ollama.log
+node_modules/
+.DS_Store
+Thumbs.db
+*.ndjson

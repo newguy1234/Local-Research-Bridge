@@ -102,11 +102,14 @@ def _state(runner=None):
     if code or not branch:
         return {"ok": False, "error": "detached HEAD; check out a branch first"}
     code, upstream, _ = _git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], runner=runner)
-    ahead = 0
+    ahead = behind = 0
     if not code and upstream:
         _, counts, _ = _git(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], runner=runner)
-        ahead = int(counts.split()[0]) if counts.split() else 0
-    return {"ok": True, "branch": branch, "upstream": upstream if not code else "", "ahead": ahead}
+        parts = counts.split()
+        ahead = int(parts[0]) if parts else 0
+        behind = int(parts[1]) if len(parts) > 1 else 0
+    return {"ok": True, "branch": branch, "upstream": upstream if not code else "",
+            "ahead": ahead, "behind": behind}
 
 
 def preview(runner=None):
@@ -132,6 +135,7 @@ def preview(runner=None):
     audit = [{"path": p, "reason": private_reason(p)} for p in tracked.splitlines()
              if p and private_reason(p)]
     return {"ok": True, "branch": st["branch"], "upstream": st["upstream"], "ahead": st["ahead"],
+            "behind": st.get("behind", 0),
             "include": include, "excluded": excluded, "blocked": blocked,
             "tracked_private": audit,
             "note": "data/ (chats, memory, knowledge graph, goals, private filters), index/, "
@@ -145,6 +149,10 @@ def publish(message="", runner=None):
     pv = preview(runner)
     if not pv["ok"]:
         return pv
+    if pv.get("behind"):
+        return {"ok": False, "error": f"local branch is {pv['behind']} commit(s) behind "
+                f"{pv['upstream']}; pull/rebase first (push would be rejected "
+                "non-fast-forward). Nothing was staged or committed.", "preview": pv}
     if pv["blocked"]:
         return {"ok": False, "error": "stopped: tracked private file(s) would be published: "
                 + ", ".join(b["path"] for b in pv["blocked"]), "preview": pv}

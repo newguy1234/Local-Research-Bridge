@@ -176,7 +176,11 @@ class Worker:
                 else:
                     device = "gpu"
             opts = dict(t.get("options") or {}, device=device, unattended=True)
-            if t.get("harness"):
+            if opts.get("kind") == "knowledge_growth":  # i033: deterministic CPU job, no model/GPU contention
+                import knowledge_growth
+                result = knowledge_growth.run_once(cap=int(opts.get("cap") or 10), force=bool(opts.get("force")))
+                emit({"type": "token", "text": json.dumps(result, indent=1)})
+            elif t.get("harness"):
                 self.app.run_harness({"harness": t["harness"], "task": t["prompt"], "model": t["model"], "options": opts}, emit)
             else:
                 self.app.chat({"model": t["model"], "messages": [{"role": "user", "content": t["prompt"]}], "options": opts}, emit)
