@@ -1,8 +1,8 @@
 """Save papers from the browser (the Edge extension in edge_extension/) into the shared paper library.
 
-The record and its PDF are written exactly the way the paper-library tool does it (paperlib.add_record under its file
-lock, PDF named by pdfdownload.pdf_name, library_pdf/pdf_sha256/pdf_source set), so Claude, the local agents and the
-MCP clients all see the paper at once.
+The record and its PDF are written through the built-in paperlib store (add_record under its file
+lock, PDF named by paperlib.pdf_name, library_pdf/pdf_sha256/pdf_source set), so Muse, the local
+agents and the MCP clients all see the paper at once.
 
 PDF bytes come from the browser when it can fetch them with your own access (the tab you are viewing). Otherwise the
 app downloads the link itself. Never from shadow libraries; the file must really be a PDF (starts with %PDF), at most
@@ -21,7 +21,6 @@ from pathlib import Path
 
 import guard
 
-SKILL = Path.home() / ".claude" / "skills" / "paper-library"
 BLOCKED = ("sci-hub", "scihub", "libgen", "library.lol", "z-lib", "zlibrary", "z-library", "1lib.", "annas-archive",
            "singlelogin", "booksc.", "b-ok.", "libstc", "nexus")
 MAX_BYTES = 60 * 2 ** 20
@@ -29,12 +28,8 @@ UA = {"User-Agent": "Mozilla/5.0 (compatible; local-research-bridge/1.0; persona
 
 
 def _pl(lib):
-    os.environ["PAPERLIB_DIR"] = str(lib)
-    if str(SKILL) not in sys.path:
-        sys.path.insert(0, str(SKILL))
     import paperlib
-    import pdfdownload
-    return paperlib, pdfdownload
+    return paperlib, paperlib  # pdf_name lives in paperlib now
 
 
 def blocked(url):
@@ -84,10 +79,12 @@ def openalex_meta(doi):
 def check(meta, lib=None):
     """Is this paper in the library already? -> {in_library, id, title, has_pdf}"""
     lib = Path(lib or guard.LIBRARY)
+    if not lib.is_dir():
+        return {"in_library": False, "error": f"Paper library folder not found: {lib}. Nothing was saved, moved or deleted. Create that folder or choose your existing library in Settings > Paper library."}
     pl, _ = _pl(lib)
     arx, doi = ids_from(meta.get("url", ""))
     rec = {"title": meta.get("title", ""), "doi": pl.norm_doi(meta.get("doi") or doi), "arxiv": pl.norm_arxiv(meta.get("arxiv") or arx)}
-    papers = pl.load()
+    papers = pl.load(lib)
     i = pl.find(papers, rec)
     if i is None:
         return {"in_library": False, "arxiv": rec["arxiv"], "doi": rec["doi"]}
@@ -102,6 +99,8 @@ def save(meta, lib=None):
     """meta: title, authors, year, venue, doi, arxiv, url, pdf_url, abstract, tags, project, notes, pdf_b64, want_pdf.
     Returns {ok, status, id, title, pdf, message}."""
     lib = Path(lib or guard.LIBRARY)
+    if not lib.is_dir():
+        return {"ok": False, "message": f"Paper library folder not found: {lib}. Nothing was saved, moved or deleted. Create that folder or choose your existing library in Settings > Paper library."}
     pl, pdl = _pl(lib)
     url, pdf_url = (meta.get("url") or "").strip(), (meta.get("pdf_url") or "").strip()
     for u in (url, pdf_url):
@@ -153,8 +152,8 @@ def save(meta, lib=None):
            "notes": ((meta.get("notes") or "").strip() + f" Saved from Microsoft Edge by the user on {today}.").strip(),
            "source": "edge-extension"}
     abstract = (meta.get("abstract") or info.get("abstract") or "").strip()
-    with pl.Lock(pl.db_path()):
-        papers = pl.load()
+    with pl.Lock(pl.db_path(lib)):
+        papers = pl.load(lib)
         status, r = pl.add_record(papers, rec)
         if abstract and not r.get("abstract"):
             r["abstract"] = abstract[:5000]
@@ -175,6 +174,6 @@ def save(meta, lib=None):
             pdf_msg = "PDF already in the library"
         else:
             pdf_msg = "no PDF" + (f": {note}" if note else "")
-        pl.save(papers)
+        pl.save(papers, lib)
     return {"ok": True, "status": status, "id": r["id"], "title": r.get("title", ""), "pdf": r.get("library_pdf"),
             "message": f"{'Added' if status == 'added' else 'Already there, updated'}: {r.get('title') or r['id']} · {pdf_msg}"}

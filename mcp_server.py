@@ -1,4 +1,4 @@
-"""Local Research Bridge as an MCP server: any MCP client (Claude Code, Claude Desktop, Cursor, VS Code, LM Studio,
+"""Local Research Bridge as an MCP server: any MCP client (Muse, Cursor, VS Code, LM Studio,
 Open WebUI, another agent) gets the same paper tools the app's own models use, with the same guard rails.
 
 Run:

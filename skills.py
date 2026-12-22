@@ -1,5 +1,6 @@
-"""Skills: instruction packs (SKILL.md with name/description front matter), like Claude's.
-Loaded from ./skills, ~/.claude/skills and any folder listed in skills_paths.json."""
+"""Skills: instruction packs (SKILL.md with name/description front matter).
+Loaded from ./skills and any folder listed in skills_paths.json (add your Muse
+skills folder there if you want to share skills with it; nothing is read by default)."""
 import json
 import re
 from pathlib import Path
@@ -8,7 +9,7 @@ HERE = Path(__file__).resolve().parent
 
 
 def roots():
-    r = [HERE / "skills", Path.home() / ".claude" / "skills"]
+    r = [HERE / "skills"]
     extra = HERE / "skills_paths.json"
     if extra.exists():
         r += [Path(p) for p in json.loads(extra.read_text(encoding="utf-8"))]

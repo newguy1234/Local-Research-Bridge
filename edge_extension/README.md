@@ -1,8 +1,8 @@
 # Edge extension: save papers to the library
 
 Saves the paper you are looking at (or a PDF link) into the shared paper library
-(`OneDrive\ClaudePaperLibrary`, or wherever Settings → Paper library points), with its PDF.
-Claude, the local agents and the MCP clients all see it at once.
+(`OneDrive\PaperLibrary` by default, or wherever Settings → Paper library points), with its PDF.
+Muse, the local agents and the MCP clients all see it at once.
 
 ## Install (once)
 1. Open `edge://extensions` in Edge.

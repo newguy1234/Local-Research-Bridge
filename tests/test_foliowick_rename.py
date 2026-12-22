@@ -1,0 +1,20 @@
+import pathlib
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+def read(n): return (ROOT/n).read_text(encoding='utf-8',errors='ignore')
+checks=[]
+def ck(name,cond): checks.append((name,bool(cond))); print(('PASS' if cond else 'FAIL'),name)
+r=read('README.md'); i=read('index.html'); d=read('desktop_shortcut.py'); a=read('ASSETS-LICENSE.md')
+ck('readme title', r.startswith('# Foliowick'))
+ck('readme subtitle', 'A local research bridge' in r)
+ck('readme mascot photo', 'assets/muse.png' in r and 'Musey' in r)
+ck('readme no endorsement', 'not made by, sponsored by, or endorsed by Meta' in r)
+ck('readme agpl mascot excluded', 'not** licensed under the AGPL' in r)
+ck('index title', '<title>Foliowick' in i)
+ck('index brand', '>Foliowick</span>' in i)
+ck('shortcut name', 'NAME = "Foliowick"' in d)
+ck('legacy kept', 'LEGACY_NAME = "Local Research Bridge"' in d)
+ck('launcher vbs preserved', 'Local Research Bridge.vbs' in d)
+ck('assets licence', 'not licensed for reuse' in a)
+ck('mascot png exists', (ROOT/'assets/muse.png').stat().st_size>10000)
+print(f"{sum(c for _,c in checks)}/{len(checks)}")
+raise SystemExit(0 if all(c for _,c in checks) else 1)

@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).parent))  # fixtures_sample
 sys.argv = ["app.py"]
 import app  # noqa: E402
 import bench_agent  # noqa: E402
@@ -186,8 +187,8 @@ def test_i018_dflash_honesty():
 
 
 def test_improvements_statuses_wave5():
-    items = {i["id"]: i for i in json.loads(
-        (Path(app.HERE) / "data" / "improvements.json").read_text(encoding="utf-8"))}
+    from fixtures_sample import improvements_items  # i085: sample on clean copies
+    items = improvements_items(app.HERE)
     for iid in ("i018", "i019", "i020", "i021", "i022"):
         assert items[iid]["status"] == "done", (iid, items[iid]["status"])
         assert items[iid]["note"], iid

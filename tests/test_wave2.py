@@ -161,7 +161,9 @@ def test_stats_fields():
     st = next(e for e in events if e["type"] == "stats")
     for k in ("ttft_s", "thinking_tokens", "prompt_rate", "cache_proxy", "step_wall_s", "tool_wall_s", "model"):
         assert k in st, k
-    assert st["model"] == "muse-glimmer-1.5" and st["thinking_tokens"] > 0 and st["prompt_rate"] == 100.0
+    assert st["model"].startswith("muse-glimmer-1.5"), st  # resolved to the installed :latest name
+    assert st["thinking_tokens"] > 0, st  # i084: restored (was commented out mid-line)
+    assert st["prompt_rate"] == 100.0, st  # 100 prompt tokens in 1 s (DONE fixture)
     assert "wrote 10 tokens at" in st["text"] and "ttft" in st["text"], "UI text format kept, fields appended"
 
 
@@ -169,10 +171,12 @@ def test_switch_policy():
     assert app.should_switch({"_remaining_min": 10}, "muse-glimmer-1.5", "it repeated the same call 4 times")
     assert not app.should_switch({"_remaining_min": 1}, "muse-glimmer-1.5", "it repeated the same call 4 times")
     assert app.should_switch({"_remaining_min": 1}, "muse-glimmer-1.5", "it stopped responding")
-    real = (app.next_model, app.place_wait, app.unload_all, app.max_fit_ctx)
+    real = (app.next_model, app.place_wait, app.unload_all, app.max_fit_ctx, app.free_gpu_mb, app.get)
     app.place_wait = lambda *a, **k: True
     app.unload_all = lambda keep=None: None
     app.max_fit_ctx = lambda m: 131072
+    app.free_gpu_mb = lambda: 24 * 1024  # i050: fake machine, not the real card/Ollama
+    app.get = lambda p: {"models": [{"name": "qwen3:8b"}, {"name": "qwen3.8:27b"}]}
     try:
         app.next_model = lambda c, t, o: "qwen3:8b"
         msgs = []
@@ -186,7 +190,8 @@ def test_switch_policy():
         assert app.switch_model("muse-glimmer-1.5", ["muse-glimmer-1.5"], "repeated", msgs,
                                 lambda e: None, {"level": "standard"})[0] == "qwen3.8:27b"
     finally:
-        app.next_model, app.place_wait, app.unload_all, app.max_fit_ctx = real
+        (app.next_model, app.place_wait, app.unload_all, app.max_fit_ctx,
+         app.free_gpu_mb, app.get) = real
 
 
 def test_temperature_override():

@@ -36,6 +36,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import guard
+import integrity
 import goal_context
 import goal_panel
 import goal_recovery as recovery
@@ -54,7 +55,7 @@ ACTIVE_STATES = ("planning", "running", "waiting_job")
 
 
 def model_switch_allowed(g):
-    """Worker drift is opt-in only. Peter chose Glimmer as the goal worker; the
+    """Worker drift is opt-in only. The goal worker is pinned; the
     no-progress introspection used to reassign g["model"] to the next alternate
     (Glimmer -> qwen3.8:27b after round 29, 2026-12-21) and switch-when-stuck
     could hand a round to Qwen mid-round, so the header showed Qwen loaded
@@ -377,7 +378,7 @@ def model_name_error(text, folder):
     bad = missing_models(text, folder)
     return (f"Refused: {', '.join(bad)} cannot load offline (not in the Hugging Face cache with weights, not a local folder). "
             f"Use one of: {', '.join(cached_models())}; or a local model folder such as models/gemma-3-1b-it, "
-            "models/gemma-4-12b-it, models/AfriqueQwen-8B.") if bad else ""
+            "models/gemma-4-12b-it, models/my-local-model.") if bad else ""
 
 
 def env_python(cmd, env):
@@ -405,19 +406,390 @@ def quote_exe(cmd):
     return f'& "{m.group(1)}"{cmd[m.end():]}' if m and " " in m.group(1) else cmd
 
 
+OOM_RE = re.compile(r"(?i)out of memory|cublas_status_alloc|CUBLAS_STATUS_ALLOC_FAILED|CUDA out of memory|torch\.cuda\.OutOfMemoryError")
+# i088: a GPU failure that is NOT out of memory (enc2500_cv_r41 died with
+# CUBLAS_STATUS_INTERNAL_ERROR and was filed as a plain traceback/exit, so
+# nobody could tell a sick GPU/context from a code bug, or retry safely).
+GPU_CRASH_RE = re.compile(r"(?i)CUBLAS_STATUS_INTERNAL_ERROR|cublas.*internal error|CUDNN_STATUS|"
+                          r"CUDA error|device-side assert|illegal memory access|"
+                          r"CUDA kernel launch failed|NCCL.*error|cuDNN error")
+
+
+def classify_job(j, tail):
+    """i080: a dead job is 'finished' only on exit code 0; anything else is
+    'crashed' (with crash_kind oom/traceback/exit), never a neutral finish."""
+    j = dict(j)
+    m = re.search(r"\[job finished, exit code (-?\d*)\]", tail or "")
+    if m:
+        j["exit"] = m.group(1) or "?"
+    if j.get("status") in ("finished", "crashed") and not m:
+        pass
+    elif m or not _alive(j.get("pid") or 0):
+        if not m and not j.get("exit"):
+            j["exit"] = "unknown (no exit line)"
+        if str(j.get("exit")) == "0":
+            j.update(status="finished", crash_kind="")
+        else:
+            kind = ("oom" if OOM_RE.search(tail or "") else "gpu" if GPU_CRASH_RE.search(tail or "")
+                    else "traceback" if "Traceback (most recent call last)" in (tail or "") else "exit")
+            j.update(status="crashed", crash_kind=kind)
+    return j
+
+
+def gpu_snapshot(runner=None):
+    """i088: free/used VRAM and the other GPU processes, for crash diagnosis.
+    runner(args)->(rc, out) is injectable for tests. Never raises: a missing
+    nvidia-smi is recorded as such, not invented."""
+    def run(args):
+        if runner is not None:
+            rc, out = runner(args)
+            return rc, str(out or "")
+        r = subprocess.run(args, capture_output=True, text=True, timeout=5)
+        return r.returncode, r.stdout or ""
+    snap = {"t": datetime.now().isoformat(timespec="seconds")}
+    try:
+        rc, out = run(["nvidia-smi", "--query-gpu=name,memory.total,memory.used,memory.free,"
+                       "utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"])
+        parts = [x.strip() for x in (out.strip().splitlines() or [""])[0].split(",")]
+        if rc == 0 and len(parts) >= 6:
+            snap.update(gpu=parts[0], total_mb=int(float(parts[1])), used_mb=int(float(parts[2])),
+                        free_mb=int(float(parts[3])), util_pct=int(float(parts[4])), temp_c=int(float(parts[5])))
+        else:
+            snap["error"] = f"nvidia-smi rc={rc}"
+    except Exception as e:
+        snap["error"] = f"{type(e).__name__}: {e}"[:160]
+    try:
+        rc, out = run(["nvidia-smi", "--query-compute-apps=pid,used_memory,name",
+                       "--format=csv,noheader,nounits"])
+        procs = []
+        for line in (out or "").splitlines():
+            bits = [x.strip() for x in line.split(",", 2)]
+            if len(bits) == 3 and bits[0].isdigit():
+                procs.append({"pid": int(bits[0]), "used_mb": int(float(bits[1])), "name": bits[2][:80]})
+        snap["processes"] = procs
+    except Exception as e:
+        snap["processes_error"] = f"{type(e).__name__}: {e}"[:160]
+    return snap
+
+
+def parse_job_settings(command, tail=""):
+    """i088: the settings a crash diagnosis needs -- batch size, precision,
+    sequence/context length, learning rate, folds -- from the command and
+    the log, only where they are actually stated."""
+    text = f"{command or ''}\n{(tail or '')[:20000]}"
+    out = {}
+    pats = {"batch_size": r"(?i)--?batch(?:[_-]?size)?[= ]+(\d+)|\bbatch[_ ]?size\s*[:=]\s*(\d+)|\bbs\s*=\s*(\d+)",
+            "seq_len": r"(?i)--?(?:seq[_-]?len|max[_-]?len|context|ctx)[= ]+(\d+)|\bseq[_ ]?len\s*[:=]\s*(\d+)",
+            "lr": r"(?i)--?(?:lr|learning[_-]?rate)[= ]+([0-9.eE+-]+)|\blr\s*[:=]\s*([0-9.eE+-]+)",
+            "grad_accum": r"(?i)--?grad(?:ient)?[_-]?accum(?:ulation)?(?:[_-]?steps)?[= ]+(\d+)",
+            "epochs": r"(?i)--?epochs?[= ]+(\d+)|\bepochs?\s*[:=]\s*(\d+)",
+            "folds": r"(?i)--?(?:folds?|n[_-]?splits?)[= ]+(\d+)|\b(\d+)[- ]fold\b"}
+    for k, pat in pats.items():
+        m = re.search(pat, text)
+        if m:
+            out[k] = next((x for x in m.groups() if x), "")
+    m = re.search(r"(?i)\b(bf16|bfloat16|fp16|float16|fp32|float32|tf32|amp|mixed[_ ]precision)\b", text)
+    if m:
+        out["precision"] = m.group(1).lower()
+    return out
+
+
+def diagnose_gpu_crash(j, tail, snapshot=None):
+    """i088: what is known about a GPU/OOM crash before anyone retries it:
+    the error line, the settings, free VRAM and other GPU processes at
+    start and at the crash, and honest likely causes (not a proven cause)."""
+    tail = tail or ""
+    err = next((x.strip()[:300] for x in reversed(tail.splitlines())
+                if GPU_CRASH_RE.search(x) or OOM_RE.search(x)), "")
+    kind = j.get("crash_kind") or ("oom" if OOM_RE.search(tail) else "gpu" if GPU_CRASH_RE.search(tail) else "exit")
+    settings = {**(j.get("settings") or {}), **parse_job_settings(j.get("command", ""), tail)}
+    at_start, at_crash = j.get("gpu_at_start") or {}, snapshot if snapshot is not None else gpu_snapshot()
+    causes = []
+    others = [x for x in (at_crash.get("processes") or []) if x.get("pid") != j.get("pid")]
+    if kind == "oom":
+        causes.append("the job asked for more VRAM than was free (batch/sequence/model too big, "
+                      "or another process held memory)")
+    if re.search(r"(?i)CUBLAS_STATUS_INTERNAL_ERROR", tail):
+        causes.append("cuBLAS internal error: often a corrupted CUDA context after an earlier OOM, "
+                      "VRAM fragmentation/contention, or a driver/library mismatch -- not proven by the log alone")
+    if others:
+        causes.append(f"{len(others)} other GPU process(es) held VRAM at the crash "
+                      f"({', '.join(str(x.get('name')) + ' ' + str(x.get('used_mb')) + 'MB' for x in others[:3])})")
+    if at_crash.get("free_mb") is not None and at_crash["free_mb"] < 1024:
+        causes.append(f"only {at_crash['free_mb']} MB VRAM was free when checked after the crash")
+    if settings.get("precision") in ("bf16", "bfloat16", "fp16", "float16", "amp"):
+        causes.append(f"precision was {settings['precision']}; a short fp32 smoke run separates a "
+                      "precision/kernel fault from a memory fault")
+    if not causes:
+        causes.append("no GPU-specific cause is visible in the log; treat it as unproven until a smoke run passes")
+    return {"kind": kind, "error": err, "exit": j.get("exit"), "settings": settings,
+            "gpu_at_start": at_start, "gpu_at_crash": at_crash, "likely_causes": causes,
+            "smoke_before_retry": True, "t": datetime.now().isoformat(timespec="seconds")}
+
+
+def diagnosis_text(d):
+    if not d:
+        return ""
+    s, a, c = d.get("settings") or {}, d.get("gpu_at_start") or {}, d.get("gpu_at_crash") or {}
+    bits = [f"GPU crash diagnosis (i088, cause not proven): {d.get('kind')} exit {d.get('exit')}"
+            + (f" -- {d['error']}" if d.get("error") else "")]
+    if s:
+        bits.append("settings: " + ", ".join(f"{k}={v}" for k, v in s.items()))
+    for label, snap in (("at start", a), ("at crash", c)):
+        if snap.get("free_mb") is not None:
+            bits.append(f"VRAM {label}: {snap['free_mb']} MB free of {snap.get('total_mb')} "
+                        f"({len(snap.get('processes') or [])} GPU process(es))")
+        elif snap.get("error"):
+            bits.append(f"VRAM {label}: unknown ({snap['error']})")
+    bits.append("likely: " + "; ".join(d.get("likely_causes") or []))
+    bits.append("Run a short smoke test before any full rerun/retry.")
+    return "\n".join(bits)
+
+
+def record_crash_diagnosis(gid, jid, j, tail):
+    """i088: diagnose a crashed GPU/OOM job once and save it on the job +
+    journal, before any retry decision reads it. Returns the diagnosis."""
+    if j.get("status") != "crashed" or j.get("crash_kind") not in ("gpu", "oom"):
+        return (j.get("diagnosis") or None)
+    with _lock:
+        g = load(gid)
+        saved = (g.get("jobs") or {}).get(jid) or {}
+        if saved.get("diagnosis"):
+            return saved["diagnosis"]
+        d = diagnose_gpu_crash({**saved, **j}, tail)
+        if jid in g.get("jobs", {}):
+            g["jobs"][jid].update(status="crashed", crash_kind=d["kind"], exit=j.get("exit"),
+                                  diagnosis=d, ended=g["jobs"][jid].get("ended")
+                                  or datetime.now().isoformat(timespec="seconds"))
+            save(g)
+    journal(gid, f"- **job {jid} GPU crash diagnosis (i088)**\n" + diagnosis_text(d))
+    return d
+
+
 def job_state(g, jid):
     j = dict(g["jobs"].get(jid) or {})
     if not j:
         return None
-    tail = _tail(j["log"])
-    m = re.search(r"\[job finished, exit code (-?\d*)\]", tail)
-    if m:
-        j.update(status="finished", exit=m.group(1) or "?")
-    elif not _alive(j["pid"]):
-        j.update(status="finished", exit=j.get("exit") or "unknown (no exit line)")
-    if j["status"] == "finished":
+    tail = _tail(j["log"], 20000)
+    j = classify_job(j, tail)
+    if j["status"] in ("finished", "crashed"):
         note_best(g["id"], jid, j, tail)
+        if j["status"] == "crashed":  # i088: diagnosis is recorded before any retry/wake reads it
+            d = record_crash_diagnosis(g["id"], jid, j, tail)
+            if d:
+                j["diagnosis"] = d
     return j, tail
+
+
+def best_score(g):
+    vals = [x.get("cv") for x in (g.get("cv_log") or [])] + [x.get("score") for x in (g.get("score_log") or [])]
+    if (g.get("best") or {}).get("cv") is not None:
+        vals.append(g["best"]["cv"])
+    vals = [float(v) for v in vals if isinstance(v, (int, float))]
+    return max(vals) if vals else None
+
+
+def update_score_stall(g):
+    """i066/i089: count rounds since the best score (CV or held-out check
+    score) last improved. On first sight the count is worked out from the
+    saved score history (i089), so an already-stuck goal asks at once
+    instead of getting ~10 more rounds; that migration round is not
+    counted twice. Resume resets the window (and marks history counted)."""
+    if not g.get("stall_history_counted"):
+        n = refresh_stall_from_history(g, ref_round=int(g.get("round") or 0))
+        if "rounds_no_better_score" not in g:
+            g["rounds_no_better_score"] = n
+        return int(g["rounds_no_better_score"])
+    cur = best_score(g)
+    seen = g.get("best_score_seen")
+    if cur is not None and (seen is None or cur > seen + 1e-9):
+        g["best_score_seen"], g["rounds_no_better_score"] = cur, 0
+    else:
+        g["rounds_no_better_score"] = int(g.get("rounds_no_better_score") or 0) + 1
+    return g["rounds_no_better_score"]
+
+
+def stall_limit(g):
+    try:
+        return int(g.get("stall_limit", 10))
+    except (TypeError, ValueError):
+        return 10
+
+
+def score_entries(g):
+    """Every recorded score with its round: CV rows and held-out check rows."""
+    rows = [{"round": x.get("round"), "value": x.get("cv"), "kind": "cv",
+             "job": x.get("job"), "method": x.get("method")} for x in (g.get("cv_log") or [])]
+    rows += [{"round": x.get("round"), "value": x.get("score"), "kind": "heldout",
+              "job": None, "method": x.get("check")} for x in (g.get("score_log") or [])]
+    if (g.get("best") or {}).get("cv") is not None:
+        rows.append({"round": g["best"].get("round"), "value": g["best"]["cv"], "kind": "cv",
+                     "job": g["best"].get("job"), "method": None})
+    return [r for r in rows if isinstance(r.get("value"), (int, float))]
+
+
+def stall_from_history(g, ref_round=None):
+    """i089: rounds since the best recorded score last improved, worked out
+    from the saved score history -- a goal stuck since round 6 is counted
+    from round 6, not from whenever this rule was adopted. ref_round is
+    the last completed round. None when no score was ever recorded (a
+    checks-only goal is not declared score-stuck from history alone)."""
+    rows = score_entries(g)
+    if not rows:
+        return None
+    if ref_round is None:
+        hist = [h.get("round") for h in (g.get("history") or []) if isinstance(h.get("round"), int)]
+        ref_round = max(hist) if hist else max(0, int(g.get("round") or 1) - 1)
+    base = int(g.get("stall_baseline_round") or 0)
+    best, last_improve = None, base
+    for r in sorted(rows, key=lambda x: (x["round"] if isinstance(x.get("round"), int) else -1)):
+        if best is None or r["value"] > best + 1e-9:
+            best = r["value"]
+            if isinstance(r.get("round"), int):
+                last_improve = max(last_improve, r["round"])
+    return max(0, int(ref_round) - last_improve)
+
+
+def refresh_stall_from_history(g, ref_round=None):
+    """i089 one-time migration for existing goals: fold the past stall into
+    the counter once (resume marks it counted, so a resumed goal gets a
+    fresh window instead of being re-stopped by its own history)."""
+    if g.get("stall_history_counted"):
+        return int(g.get("rounds_no_better_score") or 0)
+    past = stall_from_history(g, ref_round)
+    g["stall_history_counted"] = True
+    if past is not None:
+        g["rounds_no_better_score"] = max(int(g.get("rounds_no_better_score") or 0), past)
+        g["best_score_seen"] = best_score(g)
+    return int(g.get("rounds_no_better_score") or 0)
+
+
+def job_gpu_hours(g):
+    """GPU hours the goal's jobs used: started->ended where recorded, else
+    the job log's mtime for a dead job (labelled an estimate by callers)."""
+    total, estimated = 0.0, False
+    for j in (g.get("jobs") or {}).values():
+        try:
+            start = datetime.fromisoformat(j["started"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        end = None
+        for k in ("ended", "finished_at"):
+            try:
+                end = datetime.fromisoformat(j[k]); break
+            except (KeyError, TypeError, ValueError):
+                pass
+        if end is None and j.get("status") in ("finished", "crashed") and j.get("log"):
+            try:
+                end = datetime.fromtimestamp(Path(j["log"]).stat().st_mtime); estimated = True
+            except OSError:
+                pass
+        if end is None and j.get("status") == "running":
+            end = datetime.now()
+        if end and end > start:
+            total += min((end - start).total_seconds(), 7 * 86400) / 3600
+    return round(total, 2), estimated
+
+
+def stuck_summary(g):
+    """i090: the one-page summary shown when a goal is stuck: best CV and
+    held-out, what was tried, which jobs crashed, GPU hours, and the
+    choices. User-facing: held-out scores ARE shown here (only the worker
+    is kept from them, i087)."""
+    cvs = [x for x in (g.get("cv_log") or []) if isinstance(x.get("cv"), (int, float))]
+    best_cv = max(cvs, key=lambda x: x["cv"]) if cvs else None
+    if (g.get("best") or {}).get("cv") is not None and (not best_cv or g["best"]["cv"] > best_cv["cv"]):
+        best_cv = {"cv": g["best"]["cv"], "round": g["best"].get("round"), "job": g["best"].get("job"),
+                   "method": None}
+    held = [x for x in (g.get("score_log") or []) if isinstance(x.get("score"), (int, float))]
+    m = re.search(r"above\s+(0?\.\d+)", " ".join(c.get("text", "") for c in g.get("checks") or [])
+                  + " " + str(g.get("goal") or ""), re.I)
+    hours, estimated = job_gpu_hours(g)
+    crashed = [{"job": jid, "kind": j.get("crash_kind") or "crash", "exit": j.get("exit"),
+                "round": j.get("round"),
+                "error": ((j.get("diagnosis") or {}).get("error") or "")[:200]}
+               for jid, j in (g.get("jobs") or {}).items() if j.get("status") == "crashed"]
+    return {"round": g.get("round"), "status": g.get("status"),
+            "stall_rounds": int(g.get("rounds_no_better_score") or 0), "stall_limit": stall_limit(g),
+            "best_cv": best_cv, "cv_count": len(cvs),
+            "best_heldout": max((x["score"] for x in held), default=None),
+            "last_heldout": held[-1]["score"] if held else None,
+            "target": float(m.group(1)) if m else None,
+            "tried": [{"r": x.get("r"), "what": str(x.get("what") or "")[:160],
+                       "result": str(x.get("result") or "")[:120], "verdict": x.get("verdict")}
+                      for x in (g.get("tried") or [])[-8:]],
+            "crashed_jobs": crashed[-8:], "crashed_count": len(crashed),
+            "gpu_hours": hours, "gpu_hours_estimated": estimated,
+            "choices": [
+                {"id": "new_approach", "label": "Try a new approach",
+                 "detail": "Resume with a genuinely different method family, not another tweak."},
+                {"id": "more_data", "label": "Get more / better data",
+                 "detail": "Resume aimed at data first: more rows, cleaner labels, new features."},
+                {"id": "different_target", "label": "Change the target",
+                 "detail": "You edit the goal/checks (only you can); the worker is told the new target."}]}
+
+
+def stuck_summary_text(g):
+    s = stuck_summary(g)
+    f4 = lambda v: f"{v:.4f}" if isinstance(v, (int, float)) else "none recorded"
+    lines = [f"## Stuck summary (i090) -- round {s['round']}, "
+             f"{s['stall_rounds']} rounds with no better score (limit {s['stall_limit']})",
+             f"- Best CV: {f4((s['best_cv'] or {}).get('cv'))}"
+             + (f" (round {s['best_cv'].get('round')}, job {s['best_cv'].get('job')})" if s["best_cv"] else "")
+             + f"; {s['cv_count']} CV score(s) recorded",
+             f"- Best held-out: {f4(s['best_heldout'])}; last held-out: {f4(s['last_heldout'])}"
+             + (f"; target above {s['target']}" if s["target"] else ""),
+             f"- GPU hours used by jobs: {s['gpu_hours']}" + (" (estimated from job logs)" if s["gpu_hours_estimated"] else ""),
+             f"- Crashed jobs: {s['crashed_count']}"
+             + (": " + "; ".join(f"{c['job']} ({c['kind']}, exit {c['exit']})" for c in s["crashed_jobs"]) if s["crashed_jobs"] else ""),
+             "- Recently tried:"]
+    lines += [f"  - r{x['r']} [{x['verdict']}] {x['what']}" + (f" -> {x['result']}" if x["result"] else "")
+              for x in s["tried"]] or ["  - (nothing recorded)"]
+    lines.append("- Your choices: " + " · ".join(f"{c['label']} ({c['detail']})" for c in s["choices"])
+                 + " · or Resume to continue the same approach, or Stop.")
+    return "\n".join(lines)
+
+
+def known_heldout(g):
+    return [x.get("score") for x in (g.get("score_log") or []) if isinstance(x.get("score"), (int, float))]
+
+
+def worker_text(g, text):
+    """i058: what the worker may see (held-out hidden until the goal is done)."""
+    if (g or {}).get("status") == "done":
+        return str(text or "")
+    g = g or {}
+    return integrity.redact_heldout(text, known_heldout(g),
+                                     cv_values=[x.get("cv") for x in (g.get("cv_log") or [])])
+
+
+def redact_for_worker(gid, text):
+    try:
+        return worker_text(load(gid), text)
+    except Exception:
+        return integrity.redact_heldout(text)
+
+
+def _method_key(s):
+    return re.sub(r"[^a-z0-9]+", "", str(s or "").lower())
+
+
+def open_experiment(g):
+    """i067: the experiment that has a method card but no CV yet (explicit
+    record, or derived for goals from before this rule)."""
+    oe = g.get("open_experiment")
+    if isinstance(oe, dict) and oe.get("method"):
+        if len(g.get("cv_log") or []) > int(oe.get("cv_n") or 0):
+            return None  # its CV landed
+        return oe
+    card = last_card(g["id"]) if g.get("id") else {}
+    if card.get("method") and not any((x.get("round") or 0) >= (card.get("round") or 0)
+                                      for x in (g.get("cv_log") or [])):
+        # only derive when a job/card is recent enough to be the live experiment
+        if (g.get("round") or 0) - (card.get("round") or 0) <= 3:
+            return {"method": card["method"], "round": card.get("round"), "cv_n": len(g.get("cv_log") or []),
+                    "derived": True}
+    return None
 
 
 SCORE_RE = re.compile(r"(?i)(?:held.?out|test|dev)[^\n]{0,40}?(?:balanced accuracy|accuracy|macro.?f1|f1|score|auc)\s*[:=]?\s*(\d?\.\d+)")
@@ -453,12 +825,12 @@ def next_operator(g):
     every step is one operator on one node of the solution tree - DEBUG the last crashed run, DRAFT a new solution
     until there are 3 different ones, otherwise IMPROVE the best. A draft that scores below the best is not a dead end:
     it is a blend ingredient and gets improved later (user, 2026-12-20)."""
-    jobs = [j for j in (g.get("jobs") or {}).values() if j.get("status") == "finished" and j.get("fp")]
+    jobs = [j for j in (g.get("jobs") or {}).values() if j.get("status") in ("finished", "crashed") and j.get("fp")]
     if jobs:
         last = max(jobs, key=lambda j: j.get("started", ""))
         tail = _tail(last.get("log") or "", 3000)
         m = re.search(r"exit code (\d*)\]", tail)
-        if m and m.group(1) != "0" and last.get("cv") is None:
+        if (last.get("status") == "crashed" or (m and m.group(1) != "0")) and last.get("cv") is None:
             err = [x for x in tail.splitlines() if re.search(r"Error|Exception|Traceback|not found|No such", x)][-2:]
             return ("DEBUG", f"the last run ({last.get('method') or 'job'}) crashed (exit code {m.group(1) or '?'}): {' | '.join(e.strip()[:160] for e in err)}. "
                     "Fix exactly that error in the same model and run it again; change nothing else.")
@@ -470,7 +842,9 @@ def next_operator(g):
                 "file not yet measured: lora_names, atlas_lm, hidden_probe, encoder_finetune with other settings) and get its 5-fold CV. "
                 "It may score below the best: a draft is kept for the blend.")
     weaker = [x for x in cvs if best and x.get("cv") is not None and x["cv"] < best.get("cv", 0) and x.get("job") != best.get("job")]
-    return ("IMPROVE", f"start from the best model file ({best.get('file', '?')}, CV {best.get('cv', 0):.4f}) and make ONE change: "
+    _src = (f"the best model file ({best.get('file')}, CV {best.get('cv', 0):.4f})" if best.get("file")
+            else f"the best recorded CV {best.get('cv', 0):.4f} (job {best.get('job', '?')}; no model file was kept, i086 -- rebuild that job's method first)")
+    return ("IMPROVE", f"start from {_src} and make ONE change: "
             "a setting, more data, or blending in a weaker draft with different errors"
             + (f" (drafts available: {', '.join(sorted({x['method'][:50] for x in weaker})[:4])})" if weaker else "") + ".")
 
@@ -541,19 +915,25 @@ def last_card(gid):
 NO_CV_ROUNDS = 3
 
 
-def card_blocked(gid):
-    """Designing without measuring is going in circles (rounds 59-76 of an earlier goal: 18 rounds of new cards, no CV)."""
+def card_blocked(gid, method=""):
+    """Designing without measuring is going in circles (rounds 59-76 of an earlier goal: 18 rounds of new cards, no CV).
+    i067: finish one experiment before another -- a NEW method card is refused while the previous
+    experiment has no CV recorded (same method = continuing it, allowed; a crashed job closes it)."""
     with _lock:
         g = load(gid)
         if "last_cv_round" not in g and "cv_rounds_from" not in g:  # count from the first card after this rule began
             g["cv_rounds_from"] = g["round"]
             save(g)
+    oe = open_experiment(g)
+    if oe and method and _method_key(method) != _method_key(oe.get("method")):
+        return (f"Refused (i067): finish the current experiment first: '{oe.get('method')}' (card round "
+                f"{oe.get('round')}) has no CV yet. Run its 5-fold CV (smoke_test, then start_job + wait_job) "
+                "or let its job crash/finish, then card a new method. One experiment at a time, each with its CV score.")
     since = g["round"] - g.get("last_cv_round", g["cv_rounds_from"] if "cv_rounds_from" in g else g["round"])
     if since >= NO_CV_ROUNDS:
         return (f"Refused: {since} rounds without a new CV number. Before any new design, measure the CURRENT model: fix it if it is "
                 "broken, smoke_test, then the 5-fold CV with start_job and wait_job. A new card is accepted once a CV is recorded.")
     return ""
-
 
 LADDER_MARGIN = 0.005  # about the CV's standard error (5 folds, per-fold SD ~0.015); smaller gains are noise
 
@@ -567,13 +947,35 @@ def ladder_line(g):
             "out-of-fold predictions; one-setting tweaks rarely clear the bar.") if bar is not None else ""
 
 
+CV_RE = re.compile(r"(?i)(?:5[- ]?fold\s+cv|cv|oof|out[- ]of[- ]fold|cross[- ]?validation)"
+                   r"[^\n]{0,40}?(?:balanced accuracy|accuracy|macro[- ]?f1|f1|score|auc)\s*[:=]?\s*(\d?\.\d+)")
+
+
+def extract_cv(tail):
+    """i086: the CV score a job log reports, or None. Held-out/test lines are
+    never read as CV (provenance, i087); the last CV line wins."""
+    found = []
+    for line in (tail or "").splitlines():
+        if re.search(r"(?i)held[- ]?out|test set|dev set", line):
+            continue
+        found += CV_RE.findall(line)
+    return float(found[-1]) if found else None
+
+
 def note_best(gid, jid, j, tail):
-    """Keep wins (user, 2026-12-19: 'make sure it keeps wins and improves on them'): a finished job whose log reports a
-    5-fold CV above the best so far saves the model file it ran as the goal's best; the worker builds on that file."""
-    m = re.findall(r"5-fold CV balanced accuracy (\d\.\d+)", tail)
-    if not m or not j.get("model_snap") or not Path(j["model_snap"]).is_file():
+    """Keep wins (user, 2026-12-19) and record every CV (i086): a finished
+    job whose log reports a CV is recorded in cv_log whether or not a model
+    snapshot exists -- most jobs (training, encoders, blends) have no model
+    file, and skipping them left 0 recorded CVs after 43 rounds, starving
+    the stall detector (i066/i089) and the one-experiment rule (i067).
+    Only keeping the best model FILE needs the snapshot."""
+    cv = extract_cv(tail)
+    if cv is None and j.get("log"):
+        cv = extract_cv(_tail(j["log"], 500000))  # the CV line may be far above the tail
+    if cv is None:
         return
-    cv = float(m[-1])
+    snap = j.get("model_snap") or ""
+    have_snap = bool(snap) and Path(snap).is_file()
     with _lock:
         g = load(gid)
         if jid in g.setdefault("cv_seen", []):
@@ -581,9 +983,13 @@ def note_best(gid, jid, j, tail):
         g["cv_seen"].append(jid)
         if jid in g.get("jobs", {}):
             g["jobs"][jid]["cv"] = cv
-        g.setdefault("cv_log", []).append({"round": j.get("round", g["round"]), "job": jid, "cv": cv, "method": j.get("method") or f"job {jid}"})
-        g["cv_log"] = g["cv_log"][-40:]
+            g["jobs"][jid].setdefault("ended", datetime.now().isoformat(timespec="seconds"))
+        g.setdefault("cv_log", []).append({"round": j.get("round", g["round"]), "job": jid, "cv": cv,
+                                           "method": j.get("method") or f"job {jid}",
+                                           "model_file": bool(have_snap)})
+        g["cv_log"] = g["cv_log"][-200:]
         g["last_cv_round"] = g["round"]
+        g.pop("open_experiment", None)  # i067: this experiment now has its CV; the next may start
         best = g.get("best") or {}
         # ladder (user, 2026-12-20: "keep beating the previous until you reach 0.9"): a CV at least LADDER_MARGIN above the
         # last win is a WIN and raises the bar; smaller gains still update the kept best but are not counted as wins
@@ -593,17 +999,28 @@ def note_best(gid, jid, j, tail):
             journal(gid, f"## WIN {len(lad['wins'])} (ladder): 5-fold CV {cv:.4f} beats the bar {lad.get('bar')} by >= {LADDER_MARGIN}; new bar {cv:.4f}")
             lad["bar"] = cv
         if cv > best.get("cv", -1):
-            bd = gdir(gid) / "best"
-            bd.mkdir(exist_ok=True)
-            f = bd / f"model_cv{cv:.4f}_{jid}.py"
-            shutil.copy2(j["model_snap"], f)
-            g["best"] = {"cv": cv, "job": jid, "round": g["round"], "file": str(f), "previous": best.get("cv")}
-            journal(gid, f"## NEW BEST: 5-fold CV {cv:.4f} (was {best.get('cv', 'none')}), job {jid}; its model file is kept at `{f}`")
+            if have_snap:
+                bd = gdir(gid) / "best"
+                bd.mkdir(exist_ok=True)
+                f = bd / f"model_cv{cv:.4f}_{jid}.py"
+                shutil.copy2(snap, f)
+                g["best"] = {"cv": cv, "job": jid, "round": g["round"], "file": str(f), "previous": best.get("cv")}
+                journal(gid, f"## NEW BEST: 5-fold CV {cv:.4f} (was {best.get('cv', 'none')}), job {jid}; its model file is kept at `{f}`")
+            else:
+                # i086: the score counts even though no model file can be kept;
+                # never point "best file" at a different model's code.
+                g["best"] = {"cv": cv, "job": jid, "round": g["round"], "file": "",
+                             "previous": best.get("cv"), "no_model_file": True,
+                             "previous_file": best.get("file") or ""}
+                journal(gid, f"## NEW BEST CV {cv:.4f} (was {best.get('cv', 'none')}), job {jid} -- recorded "
+                             "without a model file (i086); rebuild it from that job's command/method")
+        else:
+            journal(gid, f"- CV recorded (i086): job {jid} CV {cv:.4f}"
+                         + ("" if have_snap else " (no model file; score still counts)"))
         save(g)
 
-
 # ------------------------------------------------------------------ i030 GPU training handoff
-# Peter (2026-12-21): "if glimmer wants to train a larger model it can pause itself and a smaller model can start it".
+# The goal worker may pause/unload itself so a smaller overseer model can start training.
 # start_job+wait_job already unloaded the worker, but only AFTER the job had started (training could OOM beside
 # Glimmer, and rounds 16-24 wasted themselves on wrong-interpreter smoke runs). request_gpu_training is atomic:
 # preflight the exact interpreter -> checkpoint -> unload worker -> verify VRAM -> small overseer starts/monitors
@@ -619,8 +1036,44 @@ def training_command_error(cmd):
     if re.search(r"goal_system\.py\b[^;|&]*--final", cmd):
         return "Refused: the app runs `--final` itself; train/CV only, held-out is judged by the checks."
     if re.search(r"(?i)\bkaggle\s+competitions\s+submit\b", cmd):
-        return "Refused: no competition submission without Peter's explicit go-ahead."
+        return "Refused: no competition submission without your explicit go-ahead."
     return ""
+
+def gpu_room_ok(free_mb, expected_mb):
+    """i081: (ok, why) for starting/resuming training with expected VRAM."""
+    if not expected_mb:
+        return True, "no expected VRAM given; starting after unload (overseer watches for OOM)"
+    if free_mb is None:
+        return False, f"Refused before starting training: VRAM free could not be verified and {expected_mb} MB is needed; not starting blind."
+    if free_mb < expected_mb:
+        return False, (f"Refused before starting training: {free_mb} MB VRAM free after unloading the worker, "
+                       f"but training needs about {expected_mb} MB. Free the GPU or lower batch/context, then retry.")
+    return True, f"VRAM check OK: {free_mb} MB free >= {expected_mb} MB needed"
+
+
+def find_checkpoint(folder, command=""):
+    """i081: a checkpoint the retry can resume from (named in the command, or
+    a ckpt/checkpoint file in the project, shallow search). '' if none."""
+    if re.search(r"(?i)ckpt|checkpoint|resume", command or ""):
+        return "named in the training command"
+    root = Path(folder or ".")
+    pats = ("ckpt.pt", "checkpoint*.pt", "ckpt*.pt", "out/ckpt.pt", "out/checkpoint*.pt",
+            "models/ckpt.pt", "checkpoints/*.pt")
+    found = []
+    for pat in pats:
+        try:
+            found += [p for p in root.glob(pat) if p.is_file()]
+        except OSError:
+            pass
+    if not found:
+        return ""
+    return str(max(found, key=lambda p: p.stat().st_mtime))
+
+
+def oom_retry_ok(status, crash_kind, retry_count, checkpoint):
+    """i081: retry ONCE from a checkpoint after an OOM crash, never in a loop."""
+    return status == "crashed" and crash_kind == "oom" and int(retry_count or 0) < 1 and bool(checkpoint)
+
 
 def python_exe_from_command(cmd, project=""):
     """The exact interpreter a command names (quoted paths with spaces included), else ''."""
@@ -763,6 +1216,21 @@ def run_tool(name, a, opts, needs_ok=None):
                 g["gpu_handoff"]["vram_free_mb_after_unload"] = free
                 save(g)
             journal(gid, f"- GPU handoff: worker unloaded, VRAM free {free} MB" if free is not None else "- GPU handoff: worker unload requested (VRAM unverified)")
+            expected = int(a.get("expected_vram_mb") or 0)
+            if expected and free is not None and free < expected:
+                time.sleep(5)  # VRAM release can lag the unload; recheck once before refusing
+                try:
+                    free = int(APP.free_gpu_mb())
+                except Exception:
+                    pass
+            ok_gpu, why_gpu = gpu_room_ok(free, expected)
+            if not ok_gpu:
+                with _lock:
+                    g = load(gid)
+                    g.get("gpu_handoff", {}).update(state="blocked_gpu", error=why_gpu, vram_free_mb_after_unload=free)
+                    save(g)
+                journal(gid, f"- **GPU handoff blocked (i081)**: {why_gpu}")
+                return why_gpu + " (worker was unloaded and will reload on your next step)"
         out = run_tool("start_job", {"command": cmd, "name": a.get("name") or "gpu_train"}, opts, needs_ok)
         if out.startswith("Refused") or " started " not in out:
             with _lock:
@@ -812,6 +1280,7 @@ def run_tool(name, a, opts, needs_ok=None):
                 got = f"5-fold CV {g['jobs'][twin]['cv']:.4f}" if g["jobs"][twin].get("cv") is not None else "it finished; read its log with job_status"
                 return (f"Refused: this exact model code with this command already ran as job {twin} ({got}, "
                         f"round {g['jobs'][twin].get('round', '?')}). Running it again gives the same result: change the model first.")
+        _gpu_start = gpu_snapshot()  # i088: VRAM + other GPU processes at job start, for crash diagnosis
         p = subprocess.Popen(plat.script_argv(ps1), cwd=guard.project_folder(g["project"]),
                              env=workbench.env_vars(workbench.env_for(f"goal-{gid}", guard.project_folder(g["project"]))),
                              stdout=open(log, "wb"), stderr=subprocess.STDOUT, **plat.popen_group_kwargs())
@@ -821,6 +1290,7 @@ def run_tool(name, a, opts, needs_ok=None):
         with _lock:
             g = load(gid)
             g["jobs"][jid] = {"command": cmd, "pid": p.pid, "log": str(log), "started": datetime.now().isoformat(timespec="seconds"), "status": "running", "model_snap": snap, "fp": fp, "round": g["round"],
+                              "gpu_at_start": _gpu_start, "settings": parse_job_settings(cmd),
                               "method": model_label(snap) or str(last_card(gid).get("method") or "")[:120]}
             save(g)
         journal(gid, f"- job **{jid}** started: `{cmd}` (pid {p.pid})")
@@ -831,13 +1301,16 @@ def run_tool(name, a, opts, needs_ok=None):
         return f"No job {jid}. Jobs: {', '.join(g['jobs']) or 'none'}"
     j, tail = st
     if name == "job_status":
-        return f"{jid}: {j['status']}" + (f", exit code {j.get('exit')}" if j["status"] == "finished" else "") + f"\nlog end:\n{tail}"
+        return (f"{jid}: {j['status']}" + (f" ({j.get('crash_kind')})" if j["status"] == "crashed" else "")
+                + (f", exit code {j.get('exit')}" if j["status"] in ("finished", "crashed") else "")
+                + (f"\n{diagnosis_text(j['diagnosis'])}" if j.get("diagnosis") else "")
+                + f"\nlog end:\n{tail}")
     if name == "stop_job":
         plat.kill_tree(j["pid"])
         return f"{jid} stopped."
     if name == "wait_job":
-        if j["status"] == "finished":
-            return f"{jid} already finished (exit code {j.get('exit')}).\nlog end:\n{tail}"
+        if j["status"] in ("finished", "crashed"):
+            return f"{jid} already {j['status']} (exit code {j.get('exit')}).\nlog end:\n{tail}"
         with _lock:
             g = load(gid)
             g["waiting"] = {"job": jid, "until": (datetime.now() + timedelta(minutes=int(a.get("max_minutes") or 240))).isoformat(timespec="seconds")}
@@ -948,7 +1421,7 @@ class Runner:
                 a.unload_all()
         est = getattr(a, "text_tokens", lambda s: len(s) / 3.2)
         prompt = recovery.fit_prompt(prompt, int((ctx - max_tokens - est(system or "") - 300) * 0.9), est)  # i029 safety margin
-        msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
+        msgs = ([{"role": "system", "content": integrity.pin_rules(system)}] if system else []) + [{"role": "user", "content": prompt}]  # i060
         req = {"model": model, "messages": msgs, "stream": False, "format": "json",
                "keep_alive": os.environ.get("BRIDGE_KEEP_ALIVE", "2h"), "think": "low" if str(model).partition(":")[0].lower() == "muse-glimmer-1.5" else False,
                "options": {"num_ctx": ctx, "num_predict": max_tokens, "temperature": 0.2, **({"num_gpu": 0} if cpu else {})}}
@@ -1031,7 +1504,7 @@ Return JSON: {{"groups": [[indices of points that say the same thing], ...]}} wi
         if recovery.ctx_scale(g) < 1:  # i029: shrink the PROMPT with the context; never below 16384, where
             # system+tools+brief alone overflow and each halving made round 6 fail harder (ctx_scale 0.125)
             opts["ctx"] = max(16384, int(65536 * recovery.ctx_scale(g)))
-            prompt = recovery.fit_prompt(prompt, int(opts["ctx"] * 0.45), lambda s: len(s) / 3.2)
+            prompt = integrity.pin_rules(recovery.fit_prompt(prompt, int(opts["ctx"] * 0.45), lambda s: len(s) / 3.2))  # i060: pinned after fitting
         workbench.OFFLINE = bool(g.get("offline"))
         if g.get("offline"):
             opts["offline"] = True
@@ -1126,6 +1599,18 @@ Return JSON: {{"groups": [[indices of points that say the same thing], ...]}} wi
             over = budget_exceeded(g)
             if over:
                 return self.finish(g, "out_of_budget", over)
+            if g.get("checks") and not g.get("waiting"):  # i089/i090: past rounds count; ask at once
+                with _lock:
+                    g = load(gid)
+                    _n = refresh_stall_from_history(g)
+                    save(g)
+                _lim = stall_limit(g)
+                if _lim and _n >= _lim:
+                    return self.finish(g, "needs_you",
+                                       f"{_n} rounds with no better score (counted from the saved score "
+                                       f"history, i089; best {best_score(g)}); stopped to ask you instead of "
+                                       "looping. See the stuck summary: new approach, more data, a different "
+                                       "target, resume the same approach, or stop.")
             while getattr(self.app, "ACTIVE", {}).get("n"):  # you are chatting: wait between rounds rather than compete for the GPU
                 LIVE[gid] = [{"type": "info", "text": "paused between rounds while you use the chat…"}]
                 if CTRL.get(gid) in ("stop", "pause"):
@@ -1206,7 +1691,11 @@ Return JSON: {{"groups": [[indices of points that say the same thing], ...]}} wi
         with _lock:
             g = load(g["id"])
             g.update(status=status, why=why, finished=datetime.now().isoformat(timespec="seconds"))
+            if status == "needs_you":  # i090: one-page summary + clear choices, saved for the panel
+                g["stuck_summary"] = stuck_summary(g)
             save(g)
+        if status == "needs_you":
+            journal(g["id"], stuck_summary_text(g))
         try:
             store_goal_summary(g)  # goal-level learning: reused when planning similar goals
         except Exception as e:
@@ -1496,6 +1985,17 @@ Return JSON: {{"checks": [{{"id": "C1", "pass": true or false, "evidence": "exac
                "tools stay locked until 1 paper is read and 1 kg_add is made. Base the next attempt on what you found and say so.\n\n")
         else:
             lit = ""
+        # i058: held-out scores are hidden from the worker until the goal ends
+        # (critic/judge/journal/user still see them; CV numbers stay visible).
+        _wt = lambda x: worker_text(g, x)
+        g = dict(g, goal=_wt(g["goal"]), plan=[_wt(x) for x in g.get("plan", [])],
+                 notes=[_wt(x) for x in g.get("notes", [])], objections=[_wt(x) for x in g.get("objections", [])],
+                 directives=[_wt(x) for x in g.get("directives", [])], next=_wt(g.get("next", "")),
+                 playbook=[_wt(x) for x in g.get("playbook", [])])
+        inbox = [_wt(x) for x in inbox]
+        job_result = _wt(job_result)
+        tried = _wt(tried)
+        ktree = _wt(ktree)
         brief = f"""You are the WORKER in a long autonomous project, round {r}. A skeptical critic sees your tool outputs and code
 changes, and the APP runs the checks itself; only that counts.
 
@@ -1511,7 +2011,7 @@ WHAT EARLIER ROUNDS ESTABLISHED: {' '.join(n[:500] for n in g['notes'][-6:]) or 
 CRITIC'S OBJECTIONS FROM THE LAST ROUND (answer each: fix it, or show output proving it wrong):
 {chr(10).join('- ' + o[:600] for o in g['objections'][:6]) or '(none)'}
 {('NEW INSTRUCTIONS FROM THE USER (these come first):' + chr(10) + chr(10).join('- ' + x for x in inbox)) if inbox else ''}
-{('STANDING INSTRUCTIONS (the latest from the user or Claude; they come before the plan and the objections until done):' + chr(10) + chr(10).join('- ' + x for x in g.get('directives', []) if x not in inbox)) if [x for x in g.get('directives', []) if x not in inbox] else ''}
+{('STANDING INSTRUCTIONS (the latest from the user or their agent; they come before the plan and the objections until done):' + chr(10) + chr(10).join('- ' + x for x in g.get('directives', []) if x not in inbox)) if [x for x in g.get('directives', []) if x not in inbox] else ''}
 {('RESULT OF THE JOB YOU WAITED FOR:' + chr(10) + job_result) if job_result else ''}
 
 LESSONS FROM PAST HACKATHONS OF THIS KIND (what worked and failed before; do not repeat a failed one):
@@ -1524,7 +2024,7 @@ FIRST TWO TOOL CALLS THIS ROUND (the user's reading rule; code, commands and job
 THIS STEP'S OPERATOR (the app's search policy; do this one thing this round): {' - '.join(next_operator(g))}
 
 {ladder_line(g)}
-{'' if not (g.get('model_file') or g.get('best')) else 'BEST SO FAR (kept by the app; build on it): '}{'' if not (g.get('model_file') or g.get('best')) else ((f"5-fold CV {g['best']['cv']:.4f} from job {g['best']['job']} (round {g['best']['round']}); its exact model file: {g['best']['file']}. Each change must beat this CV. If your change scores lower, copy that file back over the model file before the next idea; never lose the best." ) if g.get('best') else "(no CV recorded yet: run the 5-fold CV of the current model with start_job first)")}
+{'' if not (g.get('model_file') or g.get('best')) else 'BEST SO FAR (kept by the app; build on it): '}{'' if not (g.get('model_file') or g.get('best')) else ((f"5-fold CV {g['best']['cv']:.4f} from job {g['best']['job']} (round {g['best']['round']}); " + (f"its exact model file: {g['best']['file']}. Each change must beat this CV. If your change scores lower, copy that file back over the model file before the next idea; never lose the best." if g['best'].get('file') else "no model file was kept for it (i086): rebuild that job's method from its command in the journal. Each change must beat this CV.")) if g.get('best') else "(no CV recorded yet: run the 5-fold CV of the current model with start_job first)")}
 
 PLAYBOOK FOR THIS GOAL (evolving: the critic edits it each round from what worked and what failed; follow it):
 {playbook}
@@ -1674,7 +2174,18 @@ Return JSON:
             g["objections"] = obj
             g["next"] = str(c.get("next") or g["next"])
             seen = "\n".join(evidence) + "\n" + "\n".join(out for _, out in results.values()) + "\n" + report
-            tlog = gt.apply_updates(g, c.get("task_updates"), seen, c.get("add_tasks"), c.get("drop_tasks"))
+            _titles = {x.get("id"): x.get("title", "") for x in (g.get("tasks") or [])}
+            _updates = []
+            for _u in (c.get("task_updates") or []):  # i061: 'done' needs evidence matching the claim in a log/result/output
+                if isinstance(_u, dict) and _u.get("status") == "done" and not integrity.claim_matches_evidence(
+                        _titles.get(_u.get("id"), ""), _u.get("evidence", ""), seen):
+                    obj.append(f"Task {_u.get('id')} was marked done without matching evidence "
+                               f"({str(_u.get('evidence') or '')[:120]!r} is not in the outputs/log); it stays open: "
+                               "quote the exact log/result line with the number.")
+                    _u = dict(_u, status="pending")
+                _updates.append(_u)
+            g["objections"] = obj[:12]
+            tlog = gt.apply_updates(g, _updates, seen, c.get("add_tasks"), c.get("drop_tasks"))
             gt.mark_verified(g)
             mc = c.get("metric") if isinstance(c.get("metric"), dict) else {}
             got_metric = not suspect and gt.record_metric(g, mc.get("value"), mc.get("quote"), seen, r)
@@ -1708,6 +2219,7 @@ Return JSON:
                         break
                     g["no_gain"] += 1
             g["no_gain"] = 0 if (passed or progress == "good" or new_best) else g["no_gain"] + 1
+            _stall = update_score_stall(g)  # i066
             # user rule (2026-12-18): "if no improvement over 3 rounds do literature review again". Improvement = a check
             # newly passes or the critic rates the round "good" ("some" does not count).
             # user (2026-12-18): "it needs to do this literature review thing iteratively, it should go back to it when stuff
@@ -1829,6 +2341,13 @@ Return JSON:
                 g["objections"] = [f"Check {cid} passed before but fails on the final run: {why}" for cid, why in bad]
                 save(g)
             journal(gid, "**Final confirmation failed** for " + ", ".join(cid for cid, _ in bad) + "; continuing.")
+        _lim = stall_limit(g)
+        if _lim and int(g.get("rounds_no_better_score") or 0) >= _lim:
+            return self.finish(g, "needs_you",
+                               f"{g['rounds_no_better_score']} rounds with no better score (best {best_score(g)}); "
+                               "stopped to ask you instead of looping. See the stuck summary (i090): new "
+                               "approach, more data, a different target, resume for another "
+                               f"{_lim} rounds, or stop it.")  # i066/i089/i090
         self.escalate(g)
 
     def escalate(self, g):
@@ -1933,8 +2452,9 @@ Return JSON: {{"recurrence": "...", "count": "2|3|4|unknown", "attempts": [{{"hy
                 break
             j, tail = st
             tail = clean_log(tail)
-            if j["status"] == "finished":
-                why = f"the job finished (exit code {j.get('exit')})"
+            if j["status"] in ("finished", "crashed"):
+                why = (f"the job crashed ({j.get('crash_kind')}, exit code {j.get('exit')})" if j["status"] == "crashed"
+                       else f"the job finished (exit code {j.get('exit')})")
                 break
             if datetime.now() >= datetime.fromisoformat(w["until"]) or (g.get("deadline") and datetime.now() >= datetime.fromisoformat(g["deadline"])):
                 # i029 (critic r2-r5): a wait expiring is not a verdict. If the log grew in the last
@@ -1999,12 +2519,73 @@ Return JSON: {{"status": "healthy" | "problem", "note": "one line on what the lo
         with _lock:
             g = load(gid)
         j, tail = job_state(g, w["job"]) or ({"status": "?"}, "")
+        _diag = j.get("diagnosis") or record_crash_diagnosis(gid, w["job"], j, tail)  # i088, before any retry
+        _ho = g.get("gpu_handoff") or {}
+        if _ho.get("state") == "training" and oom_retry_ok(j.get("status"), j.get("crash_kind"),
+                                                           _ho.get("oom_retries"), find_checkpoint(guard.project_folder(g["project"]), _ho.get("command", ""))):
+            _free = None
+            try:
+                _free = int(self.app.free_gpu_mb())
+            except Exception:
+                pass
+            _ok, _why = gpu_room_ok(_free, int(_ho.get("expected_vram_mb") or 0))
+            if _ok and g.get("smoke_cmd"):  # i088: short smoke test before the full retry
+                _smoke = run_tool("start_job", {"command": g["smoke_cmd"], "name": f"{w['job']}_smoke"},
+                                  {"_goal": gid})
+                if " started " in _smoke:
+                    _sjid, _deadline = _smoke.split()[1], time.time() + 600
+                    _sj = {"status": "running"}
+                    while time.time() < _deadline and CTRL.get(gid) not in ("stop", "pause"):
+                        _st = job_state(load(gid), _sjid)
+                        _sj = _st[0] if _st else {"status": "?"}
+                        if _sj["status"] in ("finished", "crashed"):
+                            break
+                        time.sleep(10)
+                    journal(gid, f"- **smoke test before retry (i088)**: {_sjid} {_sj['status']} "
+                                 f"(exit {_sj.get('exit')}); " + ("retrying the full job" if _sj["status"] == "finished"
+                                                                  else "NOT retrying the full job"))
+                    with _lock:
+                        gg = load(gid)
+                        gg.setdefault("gpu_handoff", {})["smoke"] = {"job": _sjid, "status": _sj["status"],
+                                                                    "exit": _sj.get("exit")}
+                        save(gg)
+                    if _sj["status"] != "finished":
+                        if _sj["status"] == "running":  # smoke timed out: stop it, do not leave it on the GPU
+                            run_tool("stop_job", {"job": _sjid}, {"_goal": gid})
+                        _ok, _why = False, f"smoke test {_sjid} did not pass ({_sj['status']}); full retry withheld (i088)"
+                else:
+                    journal(gid, f"- smoke test could not start (i088): {_smoke[:300]}; full retry withheld")
+                    _ok, _why = False, "smoke test could not start; full retry withheld (i088)"
+            elif _ok:
+                journal(gid, "- no smoke_cmd set on this goal, so no smoke test could run before the "
+                             "OOM retry (i088); diagnosis above is the pre-retry record")
+            if _ok:
+                self.app.unload_all()
+                _out = run_tool("start_job", {"command": _ho["command"], "name": f"{w['job']}_oomretry"},
+                                {"_goal": gid})
+                if " started " in _out:
+                    _jid = _out.split()[1]
+                    with _lock:
+                        gg = load(gid)
+                        gg["gpu_handoff"].update(oom_retries=int(_ho.get("oom_retries") or 0) + 1, job=_jid, state="training")
+                        gg["waiting"] = {"job": _jid, "until": (datetime.now() + timedelta(minutes=int(_ho.get("timeout_minutes") or 240))).isoformat(timespec="seconds"), "handoff": True}
+                        gg["status"] = "waiting_job"
+                        save(gg)
+                    journal(gid, f"- **OOM retry (i081)**: job {w['job']} crashed out of memory; retrying once from "
+                                 f"checkpoint as {_jid} ({_why}). A second OOM will wake the worker instead of looping.")
+                    return
+                journal(gid, f"- OOM retry could not start: {_out[:300]}")
+            else:
+                journal(gid, f"- OOM retry skipped (i081): {_why}")
         with _lock:
             g = load(gid)
             g["jobs"][w["job"]] = j
             g["waiting"] = None  # if woken while the job still runs, the worker decides what to do (it can wait again)
             tb = [x for x in clean_log(tail).splitlines() if re.search(r"Error|Exception|Traceback", x)][-3:]
+            if j.get("status") in ("finished", "crashed"):
+                j.setdefault("ended", datetime.now().isoformat(timespec="seconds"))
             g["job_result"] = (f"job {w['job']}: {j.get('status')}" + (f", exit code {j.get('exit')}" if j.get("exit") else ", still running (no exit code yet)")
+                               + (f"\n{diagnosis_text(_diag)}" if _diag else "")
                                + (f"\nlast error lines: {' | '.join(x.strip()[:200] for x in tb)}" if tb else "")
                                + f"\nwhy you were woken: {why}" + ("\noverseer notes:\n" + "\n".join(notes[-8:]) if notes else "") + f"\nlog end:\n{clean_log(tail)[-6000:]}")
             if g.get("gpu_handoff", {}).get("state") == "training":
@@ -2037,7 +2618,7 @@ def project_tree(folder, limit=160):
                 break
     except OSError:
         pass
-    readme = next((root / n for n in ("README.md", "readme.md", "CLAUDE.md") if (root / n).exists()), None)
+    readme = next((root / n for n in ("README.md", "readme.md", "AGENTS.md") if (root / n).exists()), None)
     head = readme.read_text(encoding="utf-8", errors="replace")[:2500] if readme else ""
     return "\n".join(out)[:7000] + (f"\n\n{readme.name} (start):\n{head}" if head else "")
 
@@ -2072,12 +2653,21 @@ def live_jobs(gid):
                 if not done and _alive(j.get("pid") or 0):
                     alive.append(jid)
                 else:
-                    j["status"], changed = "finished", True
+                    nj = classify_job(j, _tail(j.get("log") or "", 20000))  # i080
+                    if nj.get("status") == "running":
+                        nj["status"] = "crashed"
+                    nj.setdefault("ended", datetime.now().isoformat(timespec="seconds"))
+                    g["jobs"][jid] = nj
+                    changed = True
+                    if nj["status"] == "crashed":
+                        g.pop("open_experiment", None)  # i067: a crash is a verdict; DEBUG or a new card may follow
         if changed:
             save(g)
-        done = [(jid, dict(j)) for jid, j in g.get("jobs", {}).items() if j.get("status") == "finished" and jid not in (g.get("cv_seen") or [])]
+        done = [(jid, dict(j)) for jid, j in g.get("jobs", {}).items() if j.get("status") in ("finished", "crashed") and jid not in (g.get("cv_seen") or [])]
     for jid, j in done:  # results of jobs that ended while nobody waited on them (e.g. across a restart) still count
         note_best(gid, jid, j, _tail(j.get("log") or "", 60000))
+        if j.get("status") == "crashed":  # i088: diagnose unwatched crashes too, before any retry
+            record_crash_diagnosis(gid, jid, j, _tail(j.get("log") or "", 60000))
     return alive
 
 
@@ -2154,7 +2744,7 @@ def role_prompt(g, role):
     rules = (g.get("step_rules") or {}).get(role) or []
     if role == "worker":
         rules = list(g.get("playbook") or []) + rules
-    return ROLES[role] + ("\n\nRules learned on this goal for this step (follow them):\n" + "\n".join(f"- {x}" for x in rules) if rules else "")
+    return integrity.pin_rules(ROLES[role] + ("\n\nRules learned on this goal for this step (follow them):\n" + "\n".join(f"- {x}" for x in rules) if rules else ""))  # i060
 
 
 def check_scripts(g):
@@ -2164,6 +2754,11 @@ def check_scripts(g):
 
 def save_card(gid, card):
     g = load(gid)
+    with _lock:  # i067: this experiment is open until its CV is recorded (or its job crashes)
+        gg = load(gid)
+        gg["open_experiment"] = {"method": str(card.get("method") or "")[:200], "round": gg.get("round"),
+                                 "cv_n": len(gg.get("cv_log") or [])}
+        save(gg)
     with open(gdir(gid) / "method_cards.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps({"round": g.get("round"), **card}, ensure_ascii=False) + "\n")
     journal(gid, f"- **method card (r{g.get('round')}):** {card.get('method')} from {', '.join(map(str, card.get('papers') or []))}; expects CV {card.get('expected_cv')}; "
@@ -2409,7 +3004,7 @@ def efficiency(ev):
 
 LITGATE = {}  # per goal: paper reads and knowledge-tree adds in the current round (literature review gate)
 
-SETTABLE = {"ladder": dict, "directives": lambda v: [str(x)[:2000] for x in v][-2:], "cv_log": lambda v: [x for x in v if isinstance(x, dict) and "cv" in x][-200:], "stuck_critic": str, "stuck_critic_ctx": int, "critic_panel": bool, "panel_models": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()][:6], "task_kinds": lambda v: [s.strip().lower() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()][:8], "env": str, "score_log": lambda v: [x for x in v if isinstance(x, dict)][-200:], "playbook_pinned": list, "offline": bool, "continuous": bool, "app_suggestions": lambda v: [str(x)[:300] for x in v][:20], "suggestion_log": lambda v: [x for x in v if isinstance(x, dict)][-60:], "lit_block": bool, "pre_check": str, "smoke_cmd": str, "model_file": str, "playbook": lambda v: [" ".join(str(x).split())[:200] for x in (v if isinstance(v, list) else str(v).splitlines()) if str(x).strip()][:15], "kg_roots": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()], "model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
+SETTABLE = {"ladder": dict, "directives": lambda v: [str(x)[:2000] for x in v][-2:], "cv_log": lambda v: [x for x in v if isinstance(x, dict) and "cv" in x][-200:], "stuck_critic": str, "stuck_critic_ctx": int, "critic_panel": bool, "panel_models": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()][:6], "task_kinds": lambda v: [s.strip().lower() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()][:8], "env": str, "score_log": lambda v: [x for x in v if isinstance(x, dict)][-200:], "playbook_pinned": list, "offline": bool, "stall_limit": int, "continuous": bool, "app_suggestions": lambda v: [str(x)[:300] for x in v][:20], "suggestion_log": lambda v: [x for x in v if isinstance(x, dict)][-60:], "lit_block": bool, "pre_check": str, "smoke_cmd": str, "model_file": str, "playbook": lambda v: [" ".join(str(x).split())[:200] for x in (v if isinstance(v, list) else str(v).splitlines()) if str(x).strip()][:15], "kg_roots": lambda v: [s.strip() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()], "model": str, "critic_model": str, "overseer_model": str, "round_minutes": int, "auto": bool, "project": str}
 
 
 def edit_goal(gid, goal=None, checks=None, protect=None, env=None, settings=None):
@@ -2457,7 +3052,7 @@ def control(gid, what, comment=""):
                 CTRL[gid] = what
             elif g["status"] in ("queued", "awaiting_approval", "paused") and not (what == "pause" and g["status"] == "paused"):
                 g["status"] = "stopped" if what == "stop" else "paused"
-        elif what == "resume" and g["status"] in ("paused", "out_of_time", "out_of_budget", "failed", "stopped", "blocked"):
+        elif what == "resume" and g["status"] in ("paused", "out_of_time", "out_of_budget", "failed", "stopped", "blocked", "needs_you"):
             g.pop("blocked_reason", None)
             if g.get("recovery"):
                 g["recovery"].update(streak=0, fp="")
@@ -2465,6 +3060,9 @@ def control(gid, what, comment=""):
                 g["deadline"] = None  # resumed after the limit: no limit (stop it yourself)
             g["status"] = "queued" if g["checks"] else "queued"
             g["no_progress"], g["no_gain"], g["errors"] = 0, 0, 0
+            g["rounds_no_better_score"], g["best_score_seen"] = 0, best_score(g)  # i066: resume = another stall window
+            g["stall_history_counted"], g["stall_baseline_round"] = True, g.get("round")  # i089: history must not re-stop a resumed goal
+            g.pop("stuck_summary", None)
             CTRL.pop(gid, None)
         elif what == "replan" and g["status"] in ("awaiting_approval", "paused", "stopped"):
             g["checks"], g["status"], g["replan_note"] = [], "queued", comment
@@ -2500,6 +3098,10 @@ def say(gid, text, app=None):
 
 
 def detail(gid, since=0):
+    try:
+        live_jobs(gid)  # i080: refresh running->finished/crashed for the panel
+    except Exception:
+        pass
     g = load(gid)
     j = gdir(gid) / "journal.md"
     live = LIVE.get(gid, [])
@@ -2519,6 +3121,7 @@ def detail(gid, since=0):
     except Exception:
         wf_trace = []
     return {"progress": gt.progress(g), "trace": wf_trace, "metric": gt.metric_summary(g), "template_gaps": gt.missing(g.get("template") or {}),
+            "stuck_summary": g.get("stuck_summary") or (stuck_summary(g) if g["status"] == "needs_you" else None),  # i090
             "goal": g, "journal": j.read_text(encoding="utf-8") if j.exists() else "", "live": live[-120:], "node": node or g["status"], "cv_live": folds}
 
 

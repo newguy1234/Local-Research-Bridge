@@ -7,7 +7,9 @@ import os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import reader
 
-PDF = os.path.expanduser("~/OneDrive/ClaudePaperLibrary/pdfs/arxiv_2211.17192.pdf")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixtures_sample import sample_pdf  # i050: generated sample, not the private library
+PDF = str(sample_pdf())
 
 def test_table2_rows_clean():
     out = reader.tables(PDF)

@@ -36,8 +36,7 @@ def test_default_and_fallback():
         app.installed_models = lambda: ["qwen3.8:27b"]
         assert app.resolve_model("muse-glimmer-1.5") == "qwen3.8:27b"  # works before install finishes
         app.installed_models = lambda: ["muse-glimmer-1.5:latest"]
-        # installed name wins: /api/ps lists it as :latest, so GPU placement finds the loaded copy
-        assert app.resolve_model("muse-glimmer-1.5") == "muse-glimmer-1.5:latest"
+        assert app.resolve_model("muse-glimmer-1.5") == "muse-glimmer-1.5:latest"  # installed name (GPU placement)
     finally:
         app.installed_models = real
 

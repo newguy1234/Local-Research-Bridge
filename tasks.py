@@ -8,6 +8,7 @@ to the CPU or skips, as set). Results go to ./data/task_results.
 If the app is closed, a Windows scheduled task ('LocalResearchBridge wake') starts it in the background at the next
 due time; a task with `stop_after` shuts the background app down again when nothing else is due within 30 minutes.
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -20,19 +21,202 @@ from pathlib import Path
 import platform_util as plat
 
 HERE = Path(__file__).resolve().parent
-FILE = HERE / "data" / "tasks.json"
-RESULTS = HERE / "data" / "task_results"
+# i049: tests (and CI) must never touch the real timers file, results folder or
+# the real Windows wake task. Point these at a temp folder and set
+# BRIDGE_NO_WAKE=1 before importing; set_wake() then never calls schtasks.
+FILE = Path(os.environ["BRIDGE_TASKS_FILE"]) if os.environ.get("BRIDGE_TASKS_FILE") else HERE / "data" / "tasks.json"
+RESULTS = Path(os.environ["BRIDGE_TASK_RESULTS"]) if os.environ.get("BRIDGE_TASK_RESULTS") else HERE / "data" / "task_results"
 RESULTS.mkdir(parents=True, exist_ok=True)
+FILE.parent.mkdir(parents=True, exist_ok=True)
+NO_WAKE = os.environ.get("BRIDGE_NO_WAKE") == "1"
 WAKE_NAME = "LocalResearchBridge wake"
 _lock = threading.Lock()
 
 
+def _normalise(ts):
+    """i048: tolerate legacy records (when instead of due, missing runs) instead of
+    crashing every timer; quarantine one bad record, never kill the worker."""
+    out = []
+    for t in ts if isinstance(ts, list) else []:
+        if not isinstance(t, dict):
+            continue
+        t = dict(t)
+        t["due"] = t.get("due") or t.pop("when", None) or t.get("created") or datetime.now().isoformat(timespec="seconds")
+        t.setdefault("runs", []); t.setdefault("status", "waiting")
+        t.setdefault("repeat_minutes", 0); t.setdefault("model", "muse-glimmer-1.5")
+        t.setdefault("options", {}); t.setdefault("prompt", ""); t.setdefault("harness", "")
+        try:
+            d = datetime.fromisoformat(str(t["due"]).replace("Z", "+00:00"))
+            t["due"] = (d.astimezone().replace(tzinfo=None) if d.tzinfo else d).isoformat(timespec="seconds")
+        except ValueError:
+            t["status"] = "failed"
+        out.append(t)
+    return out
+
+WARNING = None  # i079/i091: set when tasks.json is damaged; shown in the UI/tool, never silent
+_corrupt_hash = None
+_corrupt_backup = None  # Path of the preserved byte-for-byte copy of the damaged file
+
+
+class TimersDamaged(RuntimeError):
+    """i091: the timers file on disk is damaged. Raised instead of ever
+    replacing it: the old timers survive in the damaged file (and its
+    preserved .corrupt-* copy) until the user recovers them."""
+
+
+def _damaged_error():
+    name = _corrupt_backup.name if _corrupt_backup else "tasks.json.corrupt-*"
+    return (f"timers file is damaged and was NOT overwritten; the damaged copy is "
+            f"preserved as {name}. Recover the timers (Timers tab -> Recover) "
+            f"before adding, cancelling or running timers.")
+
+
+def warning():
+    return WARNING
+
+
 def _load():
-    return json.loads(FILE.read_text(encoding="utf-8")) if FILE.exists() else []
+    """i079: a corrupt timers file is backed up byte-for-byte and warned
+    about, never silently treated as 'no timers' (the next save would have
+    erased every timer). The backup is made once per corrupt content, so
+    the 20 s worker tick does not spam copies."""
+    global WARNING, _corrupt_hash, _corrupt_backup
+    if not FILE.exists():
+        WARNING = None
+        return []
+    raw = b""
+    try:
+        raw = FILE.read_bytes()
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, list):
+            raise ValueError("tasks file is not a list")
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        h = hashlib.sha256(raw).hexdigest()
+        if h != _corrupt_hash:
+            _corrupt_hash = h
+            # i091: preserved copy, named with the content hash so a second
+            # damaged state in the same second never overwrites the first.
+            backup = FILE.with_name(FILE.name + ".corrupt-"
+                                    + datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + h[:8])
+            try:
+                if not backup.exists():
+                    backup.write_bytes(raw)
+                _corrupt_backup = backup
+            except OSError:
+                _corrupt_backup = None
+            print(f"WARNING: timers file {FILE} is damaged ({e}); preserved copy: "
+                  f"{_corrupt_backup}; timers are paused and the file will not be "
+                  "overwritten until it is recovered", flush=True)
+        WARNING = {"error": _damaged_error(), "file": str(FILE),
+                   "backup": _corrupt_backup.name if _corrupt_backup else "",
+                   "recoverable": True}
+        return []
+    WARNING, _corrupt_hash, _corrupt_backup = None, None, None
+    return _normalise(data)
 
 
-def _save(ts):
-    FILE.write_text(json.dumps(ts, indent=1), encoding="utf-8")
+def _on_disk_damaged():
+    """True if the timers file currently on disk cannot be parsed as a list.
+    Checked at save time (not only load time) so no code path -- add, cancel,
+    worker update, run completion -- can ever replace a damaged file."""
+    if not FILE.exists():
+        return False
+    try:
+        return not isinstance(json.loads(FILE.read_bytes().decode("utf-8")), list)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return True
+
+
+def _save(ts, _recovery=False):
+    """i079/i091: atomic save (unique tmp file in the same folder + fsync +
+    os.replace), so a crash mid-write cannot leave a half-written timers
+    file. Refuses outright while the file on disk is damaged, except for
+    recover() itself (_recovery=True, after the damaged bytes are preserved)."""
+    if not _recovery and _on_disk_damaged():
+        _load()  # refresh WARNING / preserved copy
+        raise TimersDamaged(_damaged_error())
+    FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = FILE.with_name(FILE.name + ".tmp-" + uuid.uuid4().hex[:8])
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(ts, indent=1))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, FILE)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _salvage(raw):
+    """Best-effort recovery: pull every complete timer object out of damaged
+    bytes (e.g. a truncated list keeps its finished records)."""
+    text = raw.decode("utf-8", "replace")
+    dec, out, seen, i = json.JSONDecoder(), [], set(), 0
+    while True:
+        i = text.find("{", i)
+        if i < 0:
+            break
+        try:
+            obj, end = dec.raw_decode(text, i)
+        except ValueError:
+            i += 1
+            continue
+        i = end
+        if isinstance(obj, dict) and obj.get("id") and (obj.get("due") or obj.get("when")) \
+                and obj["id"] not in seen:
+            seen.add(obj["id"])
+            out.append(obj)
+    return _normalise(out)
+
+
+def _log_recovery(msg):
+    line = f"{datetime.now().isoformat(timespec='seconds')} i091 {msg}"
+    print(line, flush=True)
+    try:
+        with open(FILE.parent / "timers-recovery.log", "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def recover(action="salvage"):
+    """i091 recovery, only ever called from the user's Restore button.
+    action='salvage': keep every complete timer record found in the damaged
+    file. action='empty': explicit user choice to start with no timers.
+    Either way the damaged bytes stay preserved in tasks.json.corrupt-* and
+    the new file is written atomically; the recovery is logged."""
+    with _lock:
+        _load()
+        if not WARNING:
+            return {"ok": True, "recovered": len(_load()), "message": "timers file is healthy; nothing to recover"}
+        raw = FILE.read_bytes() if FILE.exists() else b""
+        preserved = _corrupt_backup
+        if preserved is None or not preserved.exists():
+            h = hashlib.sha256(raw).hexdigest()
+            preserved = FILE.with_name(FILE.name + ".corrupt-"
+                                       + datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + h[:8])
+            preserved.write_bytes(raw)  # never lose the damaged original
+        if action == "empty":
+            ts = []
+        elif action == "salvage":
+            ts = _salvage(raw)
+        else:
+            return {"ok": False, "error": f"unknown recovery action {action!r}; use 'salvage' or 'empty'"}
+        _save(ts, _recovery=True)
+        globals()["WARNING"] = None
+        globals()["_corrupt_hash"] = None
+        globals()["_corrupt_backup"] = None
+        _log_recovery(f"recovered {len(ts)} timer(s) via {action}; damaged file preserved as {preserved.name}")
+    try:
+        set_wake()
+    except Exception:
+        pass
+    return {"ok": True, "recovered": len(ts), "preserved": preserved.name,
+            "message": f"Recovered {len(ts)} timer(s). The damaged file is preserved as "
+                       f"{preserved.name} and the recovery was logged in timers-recovery.log."}
 
 
 def parse_when(when):
@@ -64,9 +248,14 @@ def add(title, when, prompt="", harness="", model="muse-glimmer-1.5", repeat_min
          "status": "waiting", "runs": [], "created": datetime.now().isoformat(timespec="seconds")}
     with _lock:
         ts = _load()
+        if WARNING:  # i091: never replace a damaged timers file with just this one
+            raise TimersDamaged(_damaged_error())
         ts.append(t)
         _save(ts)
-    set_wake()
+    try:
+        set_wake()
+    except Exception:
+        pass  # i048: saved timer must not report failure
     return t
 
 
@@ -83,9 +272,15 @@ def stop(tid):
 
 def cancel(tid):
     with _lock:
-        ts = [t for t in _load() if t["id"] != tid]
+        loaded = _load()
+        if WARNING:  # i091: cancelling must not erase a damaged file either
+            raise TimersDamaged(_damaged_error())
+        ts = [t for t in loaded if t["id"] != tid]
         _save(ts)
-    set_wake()
+    try:
+        set_wake()
+    except Exception:
+        pass
 
 
 def listing():
@@ -93,8 +288,15 @@ def listing():
 
 
 def set_wake():
-    """Keep one Windows scheduled task that starts the app (in the background) at the next due time."""
-    due = sorted(t["due"] for t in _load() if t["status"] in ("waiting",))
+    """Keep one Windows scheduled task that starts the app (in the background) at the next due time.
+    i049: with BRIDGE_NO_WAKE=1 (tests/CI) this is a no-op and schtasks is never run,
+    so a test can never create, move or delete the user's real wake task."""
+    if NO_WAKE or os.environ.get("BRIDGE_NO_WAKE") == "1":
+        return None
+    loaded = _load()
+    if WARNING:  # i091: an empty list here means "damaged", not "no timers":
+        return None  # leave the Windows wake task exactly as it is
+    due = sorted(t["due"] for t in loaded if t.get("status") == "waiting" and t.get("due"))
     if not plat.IS_WIN:  # no Task Scheduler: timers fire while the server runs (keep it running, or use launchd/cron)
         return None
     if not due:
@@ -131,6 +333,8 @@ class Worker:
         now = datetime.now()
         with _lock:
             ts = _load()
+            if WARNING:  # i091: paused until recovered; run nothing, save nothing
+                return
             due = [t for t in ts if t["status"] == "waiting" and datetime.fromisoformat(t["due"]) <= now]
         for t in due:
             self.run(t)
@@ -146,7 +350,10 @@ class Worker:
             for t in ts:
                 if t["id"] == tid:
                     t.update(kw)
-            _save(ts)
+            try:
+                _save(ts)
+            except TimersDamaged as e:  # i091: file damaged mid-run; keep it, log it
+                print("task worker:", e, flush=True)
 
     def run(self, t):
         self.running = t["id"]
@@ -159,6 +366,7 @@ class Worker:
                 raise Stopped()
             log.append(ev)
         start = time.time()
+        status_override = None
         device = t["device"]
         try:
             if t.get("min_gpu_mb") or device == "gpu":
@@ -179,6 +387,8 @@ class Worker:
             if opts.get("kind") == "knowledge_growth":  # i033: deterministic CPU job, no model/GPU contention
                 import knowledge_growth
                 result = knowledge_growth.run_once(cap=int(opts.get("cap") or 10), force=bool(opts.get("force")))
+                if isinstance(result, dict) and result.get("deferred_goal_busy"):
+                    status_override = "deferred"
                 emit({"type": "token", "text": json.dumps(result, indent=1)})
             elif t.get("harness"):
                 self.app.run_harness({"harness": t["harness"], "task": t["prompt"], "model": t["model"], "options": opts}, emit)
@@ -209,11 +419,15 @@ class Worker:
                 if x["id"] == t["id"]:
                     x["runs"].append(run)
                     if x["repeat_minutes"] and status != "stopped":
-                        x["due"] = (datetime.now() + timedelta(minutes=x["repeat_minutes"])).isoformat(timespec="seconds")
+                        mins = 60 if status_override == "deferred" else x["repeat_minutes"]  # i048 retry busy day
+                        x["due"] = (datetime.now() + timedelta(minutes=mins)).isoformat(timespec="seconds")
                         x["status"] = "waiting"
                     else:
                         x["status"] = status
-            _save(ts)
+            try:
+                _save(ts)
+            except TimersDamaged as e:  # i091: result file is saved; timers file stays damaged-but-preserved
+                print("task worker:", e, flush=True)
         self.running = None
         STOP.discard(t["id"])
         set_wake()
@@ -238,19 +452,27 @@ def run_tool(name, a, opts=None):
         inherit = {k: opts[k] for k in ("level", "code", "approval", "project", "skills", "tools", "browser") if k in opts}
         if inherit.get("code"):
             inherit["approval"] = "auto"  # nobody is there to click Yes; deletes, pushes and resets are still refused
-        t = add(a["title"], a.get("when") or "now", a["prompt"], a.get("harness", ""), a.get("model") or opts.get("model") or "muse-glimmer-1.5",
-                a.get("repeat_minutes", 0), min_gpu_mb=a.get("min_gpu_mb", 0), stop_after=a.get("stop_after", False),
-                options=inherit)
+        try:
+            t = add(a["title"], a.get("when") or "now", a["prompt"], a.get("harness", ""), a.get("model") or opts.get("model") or "muse-glimmer-1.5",
+                    a.get("repeat_minutes", 0), min_gpu_mb=a.get("min_gpu_mb", 0), stop_after=a.get("stop_after", False),
+                    options=inherit)
+        except TimersDamaged as e:  # i091: tell the model plainly; do not retry around it
+            return {"error": str(e)}
         return {"scheduled": t["id"], "due": t["due"]}
     if name == "list_timers":
         out = []
         for t in listing():
-            last = t["runs"][-1] if t["runs"] else None
+            last = t["runs"][-1] if t.get("runs") else None
             if last and Path(last["result"]).exists():
                 last = dict(last, text=Path(last["result"]).read_text(encoding="utf-8")[-1500:])
-            out.append({k: t[k] for k in ("id", "title", "due", "status", "repeat_minutes", "model")} | {"last": last})
+            out.append({k: t.get(k) for k in ("id", "title", "due", "status", "repeat_minutes", "model")} | {"last": last})
+        if WARNING:
+            out.insert(0, {"warning": WARNING["error"]})
         return out
     if name == "cancel_timer":
-        cancel(a["id"])
+        try:
+            cancel(a["id"])
+        except TimersDamaged as e:
+            return {"error": str(e)}
         return "cancelled"
     raise KeyError(name)

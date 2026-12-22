@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).parent))  # fixtures_sample
 sys.argv = ["app.py"]
 import app  # noqa: E402
 import bench_agent  # noqa: E402
@@ -104,8 +105,8 @@ def test_ollama_env_surface():
 
 
 def test_improvements_statuses():
-    items = {i["id"]: i for i in json.loads(
-        (Path(app.HERE) / "data" / "improvements.json").read_text(encoding="utf-8"))}
+    from fixtures_sample import improvements_items  # i085: sample on clean copies
+    items = improvements_items(app.HERE)
     for iid in ("i001", "i002", "i003", "i004", "i005", "i006", "i007", "i009", "i010", "i011"):
         assert items[iid]["status"] == "done", (iid, items[iid]["status"])
     assert items["i008"]["status"] == "in progress"  # support done, activation pending

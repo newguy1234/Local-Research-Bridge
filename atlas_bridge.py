@@ -1,5 +1,5 @@
 """Paper Atlas inside the bridge: scholarly search (OpenAlex, arXiv, Semantic Scholar), local collections,
-open-access PDF download into the paper library's OneDrive PDF folder, quote-checked extraction with a local
+open-access PDF download into the paper library's PDF folder, quote-checked extraction with a local
 Ollama model, and evidence graphs. Its database lives in ./data/paper_atlas."""
 import os
 from pathlib import Path
@@ -13,10 +13,10 @@ from paper_atlas.store import PaperStore  # noqa: E402
 import rag  # noqa: E402
 
 STORE = PaperStore()
-# PDFs Paper Atlas downloads go into the paper library's PDF folder on OneDrive (subfolder 'atlas'), the only
-# OneDrive folder this app reads.
+# PDFs Paper Atlas downloads go into the paper library's PDF folder (subfolder 'atlas').
 PDF_DIR = rag.LIBRARY / "pdfs" / "atlas"
-PDF_DIR.mkdir(parents=True, exist_ok=True)
+if rag.LIBRARY.is_dir():  # i078: a missing library stays missing (and warned about), not recreated empty
+    PDF_DIR.mkdir(parents=True, exist_ok=True)
 STORE.set_setting("pdf_output_dir", str(PDF_DIR))
 OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
 if not OLLAMA.startswith("http"):

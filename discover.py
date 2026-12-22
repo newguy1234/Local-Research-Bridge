@@ -2,7 +2,7 @@
 
 discover_papers  search arXiv and OpenAlex (free, no key; only the search words are sent), mark what the shared
                  library already has.
-fetch_pdf        download one open-access PDF into the shared library's pdfs folder (ClaudePaperLibrary\\pdfs),
+fetch_pdf        download one open-access PDF into the shared library's pdfs folder (PaperLibrary/pdfs by default),
                  only from an allow-list of open sources, only real PDFs under 40 MB, never overwriting.
 Limits per run (opts): at most MAX_FETCH downloads and MAX_ADDS library adds, so a looping agent cannot flood
 the library. Nothing here writes anywhere else."""
@@ -140,6 +140,8 @@ def fetch_pdf(a, counter):
             name += ".pdf"
     else:
         return "Give arxiv (an id) or url."
+    if not LIB.is_dir():  # i078: never silently create a new empty library
+        return f"Paper library folder not found: {LIB}. Nothing was saved, moved or deleted. Create that folder or choose your existing library in Settings > Paper library."
     PDFS.mkdir(parents=True, exist_ok=True)
     dest = PDFS / name
     if dest.exists():

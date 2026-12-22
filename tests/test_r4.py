@@ -22,8 +22,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import reader
 from pathlib import Path
 
-PDF = Path(os.path.expanduser("~/OneDrive/ClaudePaperLibrary/pdfs/arxiv_2211.17192.pdf"))
-assert PDF.exists(), "expected the speculative decoding PDF in the shared library"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixtures_sample import sample_pdf  # i050: generated sample, not the private library
+PDF = sample_pdf()
 
 # A term that definitely occurs (the paper reports "speedup" many times) and one
 # that does not (it never reports a training learning rate for T5-small).

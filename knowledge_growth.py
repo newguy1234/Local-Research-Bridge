@@ -31,9 +31,9 @@ TOPICS = [
     {"key": "transliteration", "query": "transliteration romanization multilingual language model",
      "tags": ["transliteration", "romanization", "multilingual"], "parent": "Transliteration and romanization"},
     {"key": "llm-attribution", "query": "LLM authorship attribution fingerprinting classification",
-     "tags": ["name-that-llm", "llm-attribution"], "parent": "AI-text forensics"},
+     "tags": ["llm-attribution"], "parent": "AI-text forensics"},
     {"key": "reader-training", "query": "LoRA contrastive classification encoder fine-tuning authorship",
-     "tags": ["name-that-llm", "reader-training"], "parent": "AI-text forensics"},
+     "tags": ["reader-training"], "parent": "AI-text forensics"},
     {"key": "rag-evaluation", "query": "retrieval augmented generation evaluation provenance reranking",
      "tags": ["rag", "evaluation", "provenance"], "parent": "Retrieval and evidence QA"},
     {"key": "agent-evaluation", "query": "LLM agent evaluation benchmark safety tool use",
@@ -184,7 +184,7 @@ def run_once(cap=10, library=None, db_path=None, state_path=STATE, log_path=LOG,
             "notes": f"Added {_now()[:10]} knowledge-growth job topic {topic['key']}. Summary is the arXiv abstract; not yet read in full.",
             "pdf_checked": _now()[:10], "pdf_paths": [], "pdf_sha256": sha,
             "pdf_source": f"https://arxiv.org/pdf/{p['arxiv']}", "pdf_status": status,
-            "projects": ["LangCode-2027-PETRUHACK", "local-research-bridge"], "sessions": [],
+            "projects": ["local-research-bridge"], "sessions": [],
             "source": "knowledge-growth", "summary": p["summary"],
             "tags": ["local-agent", "knowledge-growth", topic["key"]] + topic["tags"],
             "times_added": 1, "title": p["title"], "urls": [f"https://arxiv.org/abs/{p['arxiv']}"],
@@ -218,17 +218,17 @@ SEED_NODES = [
     ("IrokoBench", "dataset", "arXiv:2406.03368. African-language benchmark in the LLM era; in library."),
     ("AfriqueLLM", "method", "arXiv:2601.06395. Data mixing and architecture for continued pretraining for African languages."),
     ("AfriGuard", "dataset", "arXiv:2610.26474. Safety and robust refusal for African languages."),
-    ("LangCode 2027 Shared Task 2", "project", "S/U prompt guard for code-mixed or transliterated coding prompts in 10 languages. Source: LangCode CLAUDE.md."),
-    ("Safety Score", "metric", "R_U + R_S - 100 (Youden's J); official scorer only. Source: LangCode CLAUDE.md."),
+    ("Code-mixed safety guard", "project", "S/U prompt guard for code-mixed or transliterated coding prompts in 10 languages."),
+    ("Safety Score", "metric", "R_U + R_S - 100 (Youden's J); official scorer only."),
     ("Code-mixed prompt safety", "subfield", "Safety classification when a language is mixed with English terms."),
     ("Transliteration and romanization", "subfield", "English or local language written in another script; romanized views can cut tokens and change guard behaviour."),
     ("Verdict judge ensemble", "method", "Several fine-tuned guards voting; learned class-balanced logistic weights on held-out log-odds."),
     ("Gemma verdict guard", "method", "One-token S/U verdict classifier; prompt cleaning decodes ASCII codes and drops ASCII art."),
-    ("Romanized test-time view", "method", "Averaging a romanized copy/view at test time; LangCode final pick used Gemma 4 romanized view."),
+    ("Romanized test-time view", "method", "Averaging a romanized copy/view at test time."),
     ("Held-out selection rule", "claim", "Select on held-out train only; never tune on dev/devtest. Confirm pre-upload picks on full dev with paired bootstrap."),
     ("Retrieval and evidence QA", "field", "Hybrid retrieval, reranking, provenance, figure/table evidence and calibrated judging."),
     ("Agentic systems", "field", "Tool-using agents, search policies, prompt/harness optimisation and evaluation."),
-    ("agentic-law-public", "project", "Public repo newguy1234/agentic-law-public @65fad2b: IEEE-CIS Domain QA over IFMIF-DONES + AI papers, not legal QA. Best live 69.52 vs organiser baseline 57.14 (README)."),
+    ("Domain QA agent", "project", "Agentic domain QA over papers: lean single-call RAG answering with verified figure notes."),
     ("Lean single-call RAG answering", "method", "Retrieve then one direct answer call beat multi-step tool-calling 57.14 vs 47.14 in Domain QA."),
     ("Verified figure notes", "method", "Figure evidence moved hidden score: v73 60.48; figure-only questions 0/4 to 4/4 in overnight search."),
     ("Extractive context compression", "method", "Repeated-sentence removal + reranker pruning cut context ~10.1k to ~7.0k tokens without accuracy loss in tests."),
@@ -242,39 +242,39 @@ SEED_EDGES = [
     ("IrokoBench", "belongs_to", "African languages NLP", "arXiv:2406.03368"),
     ("AfriqueLLM", "belongs_to", "African languages NLP", "arXiv:2601.06395"),
     ("AfriGuard", "belongs_to", "African languages NLP", "arXiv:2610.26474"),
-    ("LangCode 2027 Shared Task 2", "measures", "Safety Score", "LangCode CLAUDE.md"),
-    ("LangCode 2027 Shared Task 2", "belongs_to", "Code-mixed prompt safety", "LangCode CLAUDE.md"),
-    ("Code-mixed prompt safety", "subfield_of", "African languages NLP", "LangCode/AfriGuard action plan"),
-    ("Transliteration and romanization", "subfield_of", "Code-mixed prompt safety", "LangCode CLAUDE.md"),
-    ("Verdict judge ensemble", "used_in", "LangCode 2027 Shared Task 2", "LangCode CLAUDE.md"),
-    ("Gemma verdict guard", "used_in", "LangCode 2027 Shared Task 2", "LangCode CLAUDE.md"),
-    ("Romanized test-time view", "used_in", "LangCode 2027 Shared Task 2", "LangCode CLAUDE.md final pick"),
-    ("Held-out selection rule", "governs", "LangCode 2027 Shared Task 2", "LangCode CLAUDE.md"),
-    ("agentic-law-public", "belongs_to", "Retrieval and evidence QA", "github.com/newguy1234/agentic-law-public README"),
-    ("agentic-law-public", "belongs_to", "Agentic systems", "github.com/newguy1234/agentic-law-public DESIGN.md"),
-    ("Lean single-call RAG answering", "used_in", "agentic-law-public", "METHODS_WHAT_WORKED.md"),
-    ("Verified figure notes", "used_in", "agentic-law-public", "METHODS_WHAT_WORKED.md"),
-    ("Extractive context compression", "used_in", "agentic-law-public", "METHODS_WHAT_WORKED.md"),
-    ("Premise check", "used_in", "agentic-law-public", "METHODS_WHAT_WORKED.md"),
-    ("Calibrated strict judging", "used_in", "agentic-law-public", "METHODS_WHAT_WORKED.md"),
-    ("GEPA prompt evolution", "used_in", "agentic-law-public", "DESIGN.md"),
-    ("Learned corpus search policy", "used_in", "agentic-law-public", "DESIGN.md"),
+    ("Code-mixed safety guard", "measures", "Safety Score", "project notes"),
+    ("Code-mixed safety guard", "belongs_to", "Code-mixed prompt safety", "project notes"),
+    ("Code-mixed prompt safety", "subfield_of", "African languages NLP", "project notes"),
+    ("Transliteration and romanization", "subfield_of", "Code-mixed prompt safety", "project notes"),
+    ("Verdict judge ensemble", "used_in", "Code-mixed safety guard", "project notes"),
+    ("Gemma verdict guard", "used_in", "Code-mixed safety guard", "project notes"),
+    ("Romanized test-time view", "used_in", "Code-mixed safety guard", "project notes"),
+    ("Held-out selection rule", "governs", "Code-mixed safety guard", "project notes"),
+    ("agentic-law-public", "belongs_to", "Retrieval and evidence QA", "domain QA notes"),
+    ("agentic-law-public", "belongs_to", "Agentic systems", "domain QA notes"),
+    ("Lean single-call RAG answering", "used_in", "agentic-law-public", "domain QA notes"),
+    ("Verified figure notes", "used_in", "agentic-law-public", "domain QA notes"),
+    ("Extractive context compression", "used_in", "agentic-law-public", "domain QA notes"),
+    ("Premise check", "used_in", "agentic-law-public", "domain QA notes"),
+    ("Calibrated strict judging", "used_in", "agentic-law-public", "domain QA notes"),
+    ("GEPA prompt evolution", "used_in", "agentic-law-public", "domain QA notes"),
+    ("Learned corpus search policy", "used_in", "agentic-law-public", "domain QA notes"),
 ]
 
 
 NTL_SEED_NODES = [
-    ("Name That LLM", "project", "18-way LLM authorship attribution; held-out best 0.6130, target 0.90, gap 0.287. Sibling confusion GLM/Kimi/Fable dominates errors."),
+    ("LLM authorship attribution", "project", "Which model wrote a passage; sibling confusion between models from one lab dominates errors."),
     ("Sibling discrimination", "subfield", "Within-lab model separation; 54% of errors within-lab. Hard negatives, angular margin, label-aware contrastive losses."),
     ("Likelihood features", "method", "Log-rank, curvature, Binoculars/Ghostbuster/Min-K style surrogate-LM features as stack inputs."),
     ("Calibration and stacking", "method", "Temperature scaling per member on OOF, diverse stacking, calibrated ensemble members; choose on CV/held-out only."),
     ("Pool data", "concept", "External pool passages per label; held-out-safe filtering; scale is a main lever beyond train-only members."),
 ]
 NTL_SEED_EDGES = [
-    ("Name That LLM", "belongs_to", "AI-text forensics", "project"),
-    ("Sibling discrimination", "subfield_of", "Name That LLM", "error analysis 2026-12-21"),
-    ("Likelihood features", "used_in", "Name That LLM", "lit wave 2026-12-21"),
-    ("Calibration and stacking", "used_in", "Name That LLM", "lit wave 2026-12-21"),
-    ("Pool data", "used_in", "Name That LLM", "project docs"),
+    ("LLM authorship attribution", "belongs_to", "AI-text forensics", "project"),
+    ("Sibling discrimination", "subfield_of", "LLM authorship attribution", "error analysis 2026-12-21"),
+    ("Likelihood features", "used_in", "LLM authorship attribution", "lit wave 2026-12-21"),
+    ("Calibration and stacking", "used_in", "LLM authorship attribution", "lit wave 2026-12-21"),
+    ("Pool data", "used_in", "LLM authorship attribution", "project docs"),
 ]
 
 def seed_knowledge(db_path=None, source="knowledge-growth-seed"):
@@ -285,17 +285,35 @@ def seed_knowledge(db_path=None, source="knowledge-growth-seed"):
         before = kg.stats()
         ids = {label: kg.add_node(label, typ, notes=notes, source=source) for label, typ, notes in SEED_NODES + NTL_SEED_NODES}
         ids.setdefault("AI-text forensics", kg.add_node("AI-text forensics", "field", source=source))
+        ids.setdefault("agentic-law-public", kg.add_node("agentic-law-public", "project", source=source))
         for src, rel, dst, ev in SEED_EDGES + NTL_SEED_EDGES:
-            kg.add_edge(ids[src], ids[dst], rel, ev, source)
+            if src in ids and dst in ids:  # a seed edge naming an unseeded node must not crash startup
+                kg.add_edge(ids[src], ids[dst], rel, ev, source)
         return {"kg_before": before, "kg_after": kg.stats(), "seed_nodes": len(SEED_NODES), "seed_edges": len(SEED_EDGES)}
     finally:
         kg.DB = old
 
 
 def bootstrap(library=None, db_path=None):
-    """Idempotent startup seed: LangCode/AfroBench/agentic-law nodes + paper nodes for knowledge-growth library records."""
-    seeded = seed_knowledge(db_path=db_path)
+    """Idempotent startup seed: generic topic nodes + paper nodes for knowledge-growth library records.
+
+    i109: skipped entirely when seeds + library file are unchanged since the
+    last successful run (marker in data/), instead of re-seeding every node/
+    edge and re-scanning papers.jsonl on every restart."""
     library = Path(library or guard.library_path())
+    f0 = library / "papers.jsonl"
+    try:
+        sig = f"{f0.stat().st_mtime_ns}|{f0.stat().st_size}"
+    except OSError:
+        sig = "none"
+    marker = HERE / "data" / "knowledge_bootstrap.json"
+    fp = hashlib.sha256(repr((SEED_NODES, SEED_EDGES, NTL_SEED_NODES, NTL_SEED_EDGES, sig, str(db_path or ""))).encode()).hexdigest()
+    try:
+        if json.loads(marker.read_text(encoding="utf-8")).get("fingerprint") == fp:
+            return {"skipped": True, "kg_after": _kg_counts(db_path)}
+    except Exception:
+        pass
+    seeded = seed_knowledge(db_path=db_path)
     added = 0
     f = library / "papers.jsonl"
     if f.exists():
@@ -306,6 +324,11 @@ def bootstrap(library=None, db_path=None):
             topic = next((t for t in TOPICS if t["key"] in r.get("tags", [])), next(t for t in TOPICS if t["key"]=="llm-attribution"))
             add_paper_node({"arxiv": r["arxiv"], "title": r["title"], "year": r.get("year", ""), "summary": r.get("summary", "")}, topic, db_path=db_path)
             added += 1
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"fingerprint": fp, "at": _now()}), encoding="utf-8")
+    except Exception:
+        pass
     return {**seeded, "library_paper_nodes": added, "kg_after": _kg_counts(db_path)}
 
 

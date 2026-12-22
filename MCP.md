@@ -1,6 +1,6 @@
 # Local Research Bridge as an MCP server
 
-`mcp_server.py` gives any MCP client (Claude Code, Claude Desktop, Cursor, VS Code, LM Studio, Open WebUI, another agent)
+`mcp_server.py` gives any MCP client (Muse, Cursor, VS Code, LM Studio, Open WebUI, another agent)
 the same paper tools the app's own models use, under the same rules. The names, descriptions and parameters come from
 the app's own tool definitions, and every call runs through the app's guard, so all clients see one consistent toolset.
 
@@ -38,13 +38,11 @@ The server runs with the app's own Python. Paths on this machine:
 - Python: `C:\path\to\Local Research Bridge\.venv\Scripts\python.exe`
 - Server: `C:\path\to\Local Research Bridge\mcp_server.py`
 
-**Claude Code** (once, in a terminal; `--scope user` makes it available in every project):
+**Muse:** while the app runs, its MCP server is already listening at
+`http://127.0.0.1:8792/mcp` — connect Muse to that URL, or use the stdio
+shape below with Muse's MCP configuration.
 
-```powershell
-claude mcp add --scope user local-research-bridge -- "C:\path\to\Local Research Bridge\.venv\Scripts\python.exe" "C:\path\to\Local Research Bridge\mcp_server.py"
-```
-
-**Clients configured with a JSON file:** Claude Desktop (`claude_desktop_config.json`), Cursor (`mcp.json`), LM Studio (`mcp.json`) and most others use this shape:
+**Clients configured with a JSON file:** Cursor (`mcp.json`), LM Studio (`mcp.json`) and most others use this shape:
 
 ```json
 {

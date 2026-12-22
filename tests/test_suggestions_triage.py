@@ -5,6 +5,8 @@ import pathlib
 import sys
 import types
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))  # i050: goals imports guard etc.
+
 # goals.py imports app-side helpers; stub the minimum so the pure helpers can load.
 for name in ("app", "goal_tasks", "knowledge", "papers"):
     sys.modules.setdefault(name, types.ModuleType(name))
@@ -16,7 +18,8 @@ try:
     spec.loader.exec_module(goals)
 except Exception:
     # Fall back to exec-ing only the helper definitions if module import needs the full app.
-    src = pathlib.Path(__file__).resolve().parent.parent / "goals.py" if (pathlib.Path(__file__).resolve().parent.parent / "goals.py").exists() else pathlib.Path(__file__).with_name("goals.py").read_text(encoding="utf-8")
+    _gp = pathlib.Path(__file__).resolve().parent.parent / "goals.py"
+    src = (_gp if _gp.exists() else pathlib.Path(__file__).with_name("goals.py")).read_text(encoding="utf-8")  # i050: was Path.index
     start = src.index("def suggestion_key")
     end = src.index("def efficiency")
     goals = types.SimpleNamespace()

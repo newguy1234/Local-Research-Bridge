@@ -100,6 +100,64 @@ class BM25:
             self.df[t] += 1
             self.inv[t].append(i)
 
+    # ---- i045: persist the built index in SQLite. Rebuilding tokenised every
+    # chunk at launch (~20 s for 131k chunks); loading postings does not.
+    def save_sqlite(self, db_path, name, fingerprint):
+        import sqlite3
+        db_path = Path(db_path)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(db_path)
+        try:
+            con.executescript("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;")
+            con.executescript(
+                "CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, fingerprint TEXT, docs INTEGER);"
+                "CREATE TABLE IF NOT EXISTS docs(idx TEXT, n INTEGER, doc TEXT, len INTEGER);"
+                "CREATE TABLE IF NOT EXISTS postings(idx TEXT, term TEXT, n INTEGER, tf INTEGER);")
+            con.execute("DELETE FROM docs WHERE idx=?", (name,))
+            con.execute("DELETE FROM postings WHERE idx=?", (name,))
+            con.executemany("INSERT INTO docs VALUES (?,?,?,?)",
+                            [(name, i, json.dumps(d, ensure_ascii=False), self.lens[i])
+                             for i, d in enumerate(self.docs)])
+            con.executemany("INSERT INTO postings VALUES (?,?,?,?)",
+                            [(name, t, i, c) for i, tf in enumerate(self.tf) for t, c in tf.items()])
+            con.execute("INSERT OR REPLACE INTO meta VALUES (?,?,?)",
+                        (name, fingerprint, len(self.docs)))
+            con.executescript("CREATE INDEX IF NOT EXISTS docs_idx ON docs(idx,n);"
+                              "CREATE INDEX IF NOT EXISTS postings_idx ON postings(idx,term);")
+            con.commit()
+        finally:
+            con.close()
+
+    @classmethod
+    def load_sqlite(cls, db_path, name, fingerprint):
+        """The persisted index, or None if absent/stale/corrupt (caller rebuilds)."""
+        import sqlite3
+        if not Path(db_path).exists():
+            return None
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                row = con.execute("SELECT fingerprint, docs FROM meta WHERE name=?", (name,)).fetchone()
+                if not row or row[0] != fingerprint:
+                    return None
+                idx = cls()
+                rows = con.execute("SELECT n, doc, len FROM docs WHERE idx=? ORDER BY n", (name,)).fetchall()
+                if len(rows) != row[1]:
+                    return None
+                idx.docs = [json.loads(d) for _, d, _ in rows]
+                idx.lens = [ln for _, _, ln in rows]
+                idx.tf = [Counter() for _ in rows]
+                for term, n, tf in con.execute("SELECT term, n, tf FROM postings WHERE idx=?", (name,)):
+                    if 0 <= n < len(rows):
+                        idx.tf[n][term] = tf
+                        idx.df[term] += 1
+                        idx.inv[term].append(n)
+                return idx
+            finally:
+                con.close()
+        except Exception:
+            return None  # corrupt/old index file: rebuild, never crash search
+
     def search(self, query, k=8, k1=1.4, b=0.75):
         if not self.docs:
             return []
@@ -116,6 +174,104 @@ class BM25:
         return [dict(self.docs[i], score=round(s, 2)) for i, s in best]
 
 
+class SqliteBM25:
+    """i109: query the persisted index in place instead of loading every
+    doc/posting into memory at startup (131k chunks took seconds and the
+    background rebuild starved the UI). Only query-term postings are read;
+    .docs still materialises on demand for callers that really need it."""
+
+    def __init__(self, db_path, name, fingerprint, n_docs):
+        self.db_path, self.name, self.fingerprint = Path(db_path), name, fingerprint
+        self._n, self._avg, self._docs = n_docs, None, None
+
+    @classmethod
+    def open(cls, db_path, name, fingerprint):
+        import sqlite3
+        if not Path(db_path).exists():
+            return None
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                row = con.execute("SELECT fingerprint, docs FROM meta WHERE name=?", (name,)).fetchone()
+            finally:
+                con.close()
+            return cls(db_path, name, fingerprint, row[1]) if row and row[0] == fingerprint else None
+        except Exception:
+            return None
+
+    def __len__(self):
+        return self._n
+
+    @property
+    def docs(self):
+        if self._docs is None:
+            idx = BM25.load_sqlite(self.db_path, self.name, self.fingerprint)
+            self._docs = idx.docs if idx else []
+        return self._docs
+
+    def search(self, query, k=8, k1=1.4, b=0.75):
+        import sqlite3
+        if not self._n:
+            return []
+        con = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        try:
+            if self._avg is None:
+                self._avg = con.execute("SELECT AVG(len) FROM docs WHERE idx=?",
+                                        (self.name,)).fetchone()[0] or 1
+            score = defaultdict(float)
+            for t in set(tokens(query)):
+                rows = con.execute(
+                    "SELECT p.n, p.tf, d.len FROM postings p JOIN docs d "
+                    "ON d.idx=p.idx AND d.n=p.n WHERE p.idx=? AND p.term=?",
+                    (self.name, t)).fetchall()
+                if not rows:
+                    continue
+                idf = math.log(1 + (self._n - len(rows) + 0.5) / (len(rows) + 0.5))
+                for n, tf, ln in rows:
+                    score[n] += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * ln / self._avg))
+            best = sorted(score.items(), key=lambda x: -x[1])[:k]
+            if not best:
+                return []
+            marks = ",".join("?" * len(best))
+            docs = {n: json.loads(d) for n, d in con.execute(
+                f"SELECT n, doc FROM docs WHERE idx=? AND n IN ({marks})",
+                (self.name, *[n for n, _ in best]))}
+            return [dict(docs[n], score=round(sc, 2)) for n, sc in best if n in docs]
+        finally:
+            con.close()
+
+
+class OverlayBM25:
+    """i109: persisted PDF-chunk index + fresh library-record index, merged.
+    Adding papers changes papers.jsonl daily; that used to invalidate the
+    whole persisted index and force a full re-tokenise + re-save of every
+    PDF chunk on restart. PDF chunks are unchanged, so serve them from
+    SQLite and overlay only the (small) record docs built fresh."""
+
+    def __init__(self, base, rec_docs, valid_ids):
+        self.base, self.valid = base, valid_ids
+        self.rec = BM25()
+        for d in rec_docs:
+            self.rec.add(d)
+
+    def __len__(self):
+        return len(self.base) + len(self.rec.docs)
+
+    @property
+    def docs(self):
+        return self.rec.docs + self.base.docs
+
+    def search(self, query, k=8, k1=1.4, b=0.75):
+        merged = {}
+        for h in self.base.search(query, max(k * 3, k), k1, b) + self.rec.search(query, k, k1, b):
+            if h.get("source") == "library record" and h["id"] not in self.valid:
+                continue
+            key = (h["id"], h.get("source"), h.get("page"))
+            if key not in merged or h["score"] > merged[key]["score"]:
+                merged[key] = h
+        return sorted(merged.values(), key=lambda h: -h["score"])[:k]
+
+
 def chunk(text, size=1200, overlap=200):
     text = re.sub(r"[ \t]+", " ", text)
     out, i = [], 0
@@ -125,14 +281,55 @@ def chunk(text, size=1200, overlap=200):
     return out or [""]
 
 
-def pdf_text(path, max_pages=60, page_start=1):
+MAX_INDEX_PAGES = 60  # i039: indexing cap, always disclosed (never silent)
+
+
+def pdf_pages(path, max_pages=MAX_INDEX_PAGES, page_start=1):
+    """i039: [(page_number, text)] plus the PDF's total page count, so search
+    hits can cite a page and a >60-page PDF is labelled partly indexed."""
     from pypdf import PdfReader
+    r = PdfReader(str(path))
+    total = len(r.pages)
+    start = max(1, int(page_start))
+    pages = [(start + i, pg.extract_text() or "")
+             for i, pg in enumerate(r.pages[start - 1:start - 1 + int(max_pages)])]
+    return pages, total
+
+
+def pdf_chunks(path, max_pages=MAX_INDEX_PAGES):
+    """Chunks that keep their page: [{text, page, pages_total, partial}].
+    Chunking stays inside one page so a citation page is never wrong."""
     try:
-        r = PdfReader(str(path))
-        s = max(1, int(page_start))
-        return "\n".join((p.extract_text() or "") for p in r.pages[s - 1:s - 1 + int(max_pages)])
+        pages, total = pdf_pages(path, max_pages)
+    except Exception as e:
+        return [{"text": f"[could not read PDF: {e}]", "page": None,
+                 "pages_total": 0, "partial": False}]
+    partial = total > max_pages
+    out = []
+    for pno, text in pages:
+        for c in chunk(text):
+            if c.strip():
+                out.append({"text": c, "page": pno, "pages_total": total, "partial": partial})
+    return out or [{"text": "", "page": None, "pages_total": total, "partial": partial}]
+
+
+def partial_note(pages_total, max_pages=MAX_INDEX_PAGES):
+    return (f"partly indexed: first {max_pages} of {pages_total} pages only; "
+            f"pages {max_pages + 1}-{pages_total} are not in the search index "
+            f"(use paper_reader pages/find for them)")
+
+
+def pdf_text(path, max_pages=60, page_start=1):
+    try:
+        pages, total = pdf_pages(path, max_pages, page_start)
     except Exception as e:
         return f"[could not read PDF: {e}]"
+    text = "\n".join(t for _, t in pages)
+    last = pages[-1][0] if pages else page_start
+    if total > last:  # i039: say what was left out instead of truncating silently
+        text += (f"\n[partly read: pages {page_start}-{last} of {total}; "
+                 f"ask for page_start={last + 1} to continue]")
+    return text
 
 
 class Store:
@@ -146,13 +343,13 @@ class Store:
         self.folders = []
         self.status = "starting"
         self.cfg_path = HERE / "folders.json"
+        self.db_path = INDEX_DIR / "search_index.sqlite3"  # i045 (index/ is git-excluded)
         if self.cfg_path.exists():
             self.folders = json.loads(self.cfg_path.read_text(encoding="utf-8"))
 
     # ---------- paper library ----------
     def load_library(self, with_pdfs=False, progress=None):
-        idx = BM25()
-        recs, private = {}, set()
+        recs, private, rec_docs = {}, set(), []
         src = LIBRARY / "papers.jsonl"
         if src.exists():
             for line in src.read_text(encoding="utf-8").splitlines():
@@ -166,28 +363,81 @@ class Store:
                 recs[r["id"]] = r
                 body = " ".join([r.get("summary") or "", " ".join(r.get("findings") or []), r.get("notes") or "",
                                  " ".join(r.get("tags") or []), " ".join(r.get("authors") or [])[:400]])
-                idx.add({"id": r["id"], "title": r.get("title") or r["id"], "source": "library record",
-                         "year": r.get("year", ""), "text": body})
+                rec_docs.append({"id": r["id"], "title": r.get("title") or r["id"], "source": "library record",
+                                 "year": r.get("year", ""), "text": body})
         pdf_cache = INDEX_DIR / "pdf_chunks.pkl"
+        def _sig(p):
+            try:
+                st = p.stat(); return f"{st.st_mtime_ns}|{st.st_size}"
+            except OSError:
+                return "none"
+        def _fingerprint():
+            # i109: stat-based fingerprint. The old one needed the unpickled
+            # 159 MB pdf_chunks cache just to decide the SQLite index was
+            # current, so every restart paid the unpickle + a full rebuild
+            # check in a background thread that starved the UI of GIL.
+            return f"v2|{_sig(src)}|{_sig(pdf_cache)}|{len(rec_docs)}"  # plain: parseable for overlay check
+        idx = None
+        if not with_pdfs:  # fast path: persisted index current -> never touch the pickle
+            idx = SqliteBM25.open(self.db_path, "papers", _fingerprint())
+            if idx is not None:
+                with self.lock:
+                    self.papers, self.records = idx, recs
+                return len(recs), max(0, len(idx) - len(rec_docs))
+            import sqlite3 as _sq
+            try:
+                _con = _sq.connect(f"file:{self.db_path}?mode=ro", uri=True)
+                _row = _con.execute("SELECT fingerprint FROM meta WHERE name='papers'").fetchone()
+                _con.close()
+            except Exception:
+                _row = None
+            if _row and _row[0].split("|")[3:5] == _fingerprint().split("|")[3:5]:  # same PDF-cache signature
+                base = SqliteBM25.open(self.db_path, "papers", _row[0])
+                if base is not None:
+                    idx = OverlayBM25(base, rec_docs, set(recs))
+                    with self.lock:
+                        self.papers, self.records = idx, recs
+                    return len(recs), max(0, len(base) - int(_row[0].split("|")[5]))
         cache = pickle.loads(pdf_cache.read_bytes()) if pdf_cache.exists() else {}
         if with_pdfs:
             pdfs = [(rid, r["library_pdf"]) for rid, r in recs.items() if r.get("library_pdf") and Path(r["library_pdf"]).exists()]
             for n, (rid, p) in enumerate(pdfs):
-                key = f"{p}|{os.path.getmtime(p)}"
+                key = f"{p}|{os.path.getmtime(p)}|v2pages"  # i039: page-tagged chunks
                 if key not in cache:
-                    cache[key] = (rid, chunk(pdf_text(p)))
+                    cache[key] = (rid, pdf_chunks(p))
                 if progress and n % 20 == 0:
                     progress(f"reading PDFs {n}/{len(pdfs)}")
             pdf_cache.write_bytes(pickle.dumps(cache))
-        for key, (rid, chunks) in cache.items():
-            if rid in private or rid not in recs:
-                continue
-            title = (recs.get(rid) or {}).get("title") or rid
-            for j, c in enumerate(chunks):
-                idx.add({"id": rid, "title": title, "source": f"PDF part {j + 1}/{len(chunks)}", "text": c})
+        fingerprint = _fingerprint()
+        idx = BM25.load_sqlite(self.db_path, "papers", fingerprint)
+        n_chunks = sum(len(c) for _, c in cache.values())
+        if idx is None:
+            idx = BM25()
+            for d in rec_docs:
+                idx.add(d)
+            for key, (rid, chunks) in cache.items():
+                if rid in private or rid not in recs:
+                    continue
+                title = (recs.get(rid) or {}).get("title") or rid
+                for j, c in enumerate(chunks):
+                    if isinstance(c, dict) and c.get("page"):  # i039 page citation
+                        source = f"PDF p. {c['page']}"
+                        if c.get("partial"):
+                            source += f" ({partial_note(c['pages_total'])})"
+                        idx.add({"id": rid, "title": title, "source": source, "text": c["text"],
+                                 "page": c["page"], "pages_total": c.get("pages_total"),
+                                 "partial": bool(c.get("partial"))})
+                    else:  # pre-i039 cache entry: honest label until re-indexed
+                        text = c["text"] if isinstance(c, dict) else c
+                        idx.add({"id": rid, "title": title, "text": text,
+                                 "source": f"PDF part {j + 1}/{len(chunks)} (page unknown; re-index PDFs for page numbers)"})
+            try:
+                idx.save_sqlite(self.db_path, "papers", fingerprint)
+            except Exception:
+                pass  # persistence is an optimisation; search still works
         with self.lock:
             self.papers, self.records = idx, recs
-        return len(recs), sum(len(c) for _, c in cache.values())
+        return len(recs), n_chunks
 
     # ---------- folders ----------
     def add_folder(self, folder):
@@ -206,10 +456,8 @@ class Store:
         self.cfg_path.write_text(json.dumps(self.folders, indent=1), encoding="utf-8")
 
     def index_folders(self, progress=None, max_mb=2):
-        idx = BM25()
         cache_p = INDEX_DIR / "file_chunks.pkl"
-        cache = pickle.loads(cache_p.read_bytes()) if cache_p.exists() else {}
-        new_cache, n = {}, 0
+        entries = []  # (path, cache key, ext): walk+stat only, no file reads
         for root in self.folders:
             for dp, dns, fns in os.walk(root):
                 dns[:] = [d for d in dns if d not in SKIP_DIRS and not d.startswith(".")]
@@ -224,22 +472,49 @@ class Store:
                         continue
                     if st.st_size > max_mb * 2**20:
                         continue
-                    key = f"{p}|{st.st_mtime}"
-                    if key in cache:
-                        chunks = cache[key]
-                    else:
-                        txt = pdf_text(p) if ext == ".pdf" else p.read_text(encoding="utf-8", errors="replace")
-                        chunks = chunk(txt)
-                    new_cache[key] = chunks
-                    for j, c in enumerate(chunks):
-                        idx.add({"id": str(p), "title": p.name, "source": f"part {j + 1}/{len(chunks)}", "text": c})
-                    n += 1
-                    if progress and n % 200 == 0:
-                        progress(f"indexing files: {n}")
+                    entries.append((p, f"{p}|{st.st_mtime}|v2pages", ext))
+        fingerprint = hashlib.sha256(
+            ("|".join(sorted(k for _, k, _ in entries)) + f"|{len(entries)}").encode()).hexdigest()
+        idx = SqliteBM25.open(self.db_path, "files", fingerprint)  # i109 hit: query in place, no load
+        if idx is not None:
+            with self.lock:
+                self.files = idx
+            return len(entries)
+        cache = pickle.loads(cache_p.read_bytes()) if cache_p.exists() else {}
+        new_cache, docs = {}, []
+        for n, (p, key, ext) in enumerate(entries):
+            if key in cache:
+                chunks = cache[key]
+            elif ext == ".pdf":  # i039: page-tagged chunks + partial warning
+                chunks = pdf_chunks(p)
+            else:
+                chunks = chunk(p.read_text(encoding="utf-8", errors="replace"))
+            new_cache[key] = chunks
+            for j, c in enumerate(chunks):
+                if isinstance(c, dict) and c.get("page"):
+                    source = f"PDF p. {c['page']}"
+                    if c.get("partial"):
+                        source += f" ({partial_note(c['pages_total'])})"
+                    docs.append({"id": str(p), "title": p.name, "source": source, "text": c["text"],
+                                 "page": c["page"], "pages_total": c.get("pages_total"),
+                                 "partial": bool(c.get("partial"))})
+                else:
+                    text = c["text"] if isinstance(c, dict) else c
+                    docs.append({"id": str(p), "title": p.name, "text": text,
+                                 "source": f"part {j + 1}/{len(chunks)}"})
+            if progress and n % 200 == 0:
+                progress(f"indexing files: {n}")
         cache_p.write_bytes(pickle.dumps(new_cache))
+        idx = BM25()
+        for d in docs:
+            idx.add(d)
+        try:
+            idx.save_sqlite(self.db_path, "files", fingerprint)
+        except Exception:
+            pass
         with self.lock:
             self.files = idx
-        return n
+        return len(entries)
 
     def allowed(self, path):
         p = str(Path(path).resolve()).lower()
@@ -280,7 +555,11 @@ def fmt_hits(hits, width=700, query=None):
     for h in hits:
         t = re.sub(r"\s+", " ", h["text"])[:width]
         pdf_line = f"\npdf: {h['pdf']}" if h.get("pdf") else ""
-        out.append(f"[{h['id']}] {h['title']} ({h['source']}, score {h['score']}){pdf_line}\n{t}")
+        cite = f" [cite: p. {h['page']}]" if h.get("page") else ""  # i039
+        warn = ""
+        if h.get("partial") and "partly indexed" not in h["source"]:
+            warn = f"\n[{partial_note(h.get('pages_total') or 0)}]"
+        out.append(f"[{h['id']}] {h['title']} ({h['source']}, score {h['score']}){cite}{pdf_line}{warn}\n{t}")
     return "\n\n".join(out)
 
 

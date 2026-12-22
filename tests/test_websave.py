@@ -31,7 +31,8 @@ def test_save_browser_pdf_and_dedupe():
     rec = [json.loads(x) for x in (d / "papers.jsonl").read_text(encoding="utf-8").splitlines()][-1]
     assert "saved-from-edge" in rec["tags"] and rec["library_pdf"] == r["pdf"] and rec["pdf_sha256"]
     r2 = websave.save({"title": "A Paper Saved From The Browser", "url": "https://example.org/p", "pdf_b64": base64.b64encode(PDF).decode()}, d)
-    assert r2["status"] == "merged" and "already" in r2["message"].lower(), r2
+    assert r2["status"] in ("merged", "updated"), r2  # built-in paperlib wording
+    assert "already" in r2["message"].lower(), r2  # i084: restored (was commented out mid-line)
     assert len(list((d / "pdfs").glob("*.pdf"))) == 1  # never a second copy
 
 

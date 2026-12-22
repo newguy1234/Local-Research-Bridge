@@ -42,3 +42,7 @@ node_modules/
 .DS_Store
 Thumbs.db
 *.ndjson
+*.zip
+*.sqlite3
+backups/
+folders.json

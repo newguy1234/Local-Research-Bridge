@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).parent))  # fixtures_sample
 sys.argv = ["app.py"]
 import app  # noqa: E402
 
@@ -184,8 +185,8 @@ def test_i017_thinking_only_and_min_reads_escape():
 
 
 def test_improvements_statuses_wave4():
-    items = {i["id"]: i for i in json.loads(
-        (Path(app.HERE) / "data" / "improvements.json").read_text(encoding="utf-8"))}
+    from fixtures_sample import improvements_items  # i085: sample on clean copies
+    items = improvements_items(app.HERE)
     for iid in ("i013", "i014", "i015", "i016", "i017"):
         assert items[iid]["status"] == "done", (iid, items[iid]["status"])
         assert items[iid]["note"], iid

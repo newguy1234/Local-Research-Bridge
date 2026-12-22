@@ -1,7 +1,7 @@
 """i030 GPU training handoff tests (mock Ollama/job; no GPU, no PC). Run: python3 test_gpu_handoff.py"""
 import json, os, sys, tempfile
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parent.parent / "vmcopy"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # i050: repo root, not a VM-only copy
 sys.path.insert(0, str(Path(__file__).parent))
 import goals
 
@@ -18,9 +18,16 @@ check("normal training ok", goals.training_command_error('python src/train_reade
 check("empty refused", goals.training_command_error("") != "")
 
 # interpreter extraction incl. quoted path with spaces (critic r16/r22)
-cmd = r'& "C:\Users\psypc2\Documents\GitHub\LangCode 2027 PETRUHACK\name-that-llm\.venv-train\Scripts\python.exe" checks/ntl_smoke.py'
+cmd = r'& "C:\Users\test\Documents\GitHub\My Project 2027\.venv-train\Scripts\python.exe" checks/smoke.py'
 check("quoted exe with spaces", goals.python_exe_from_command(cmd).endswith(r".venv-train\Scripts\python.exe"))
-check("relative exe joins project", goals.python_exe_from_command(r".venv\Scripts\python.exe x.py", "/proj").startswith("/proj"))
+_proj = os.path.join(os.path.abspath(os.sep), "proj")  # native root: /proj or C:\\proj
+_joined = goals.python_exe_from_command(r".venv\Scripts\python.exe x.py", _proj)
+check("relative exe joins project", _joined.replace("/", os.sep).startswith(_proj)
+      and _joined.replace("\\", "/").endswith(".venv/Scripts/python.exe"))
+_joined_fwd = goals.python_exe_from_command(".venv/Scripts/python.exe x.py", _proj)
+check("relative exe (forward slashes) joins project",
+      _joined_fwd.replace("/", os.sep).startswith(_proj)
+      and _joined_fwd.replace("\\", "/").endswith(".venv/Scripts/python.exe"))
 
 # preflight fail-fast before unload (critic r20/r22)
 ok, msg = goals.preflight_training(cmd, "", ["numpy"])

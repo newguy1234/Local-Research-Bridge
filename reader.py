@@ -6,8 +6,8 @@ METHODS_WHAT_WORKED.md): the facts that text extraction loses sit in figures and
   figures   every figure/table caption with its page and the sentences that cite it ("Fig. 3", "Table 2"),
   tables    table rows rebuilt by grouping words on the same baseline on pages with a table caption,
   find      every passage that contains a term or number, with its page (to check a quote or a value).
-Also library_add / library_search: the shared paper library (OneDrive ClaudePaperLibrary, the one Claude uses),
-through its own CLI, so records stay in one format."""
+Also library_add / library_search: the shared paper library (Settings > Paper library,
+default OneDrive/PaperLibrary), through the built-in paperlib store, so records stay in one format."""
 import json
 import os
 import re
@@ -22,7 +22,7 @@ import fitz  # PyMuPDF
 import guard
 
 LIB = guard.library_path()
-PAPERLIB = Path.home() / ".claude" / "skills" / "paper-library" / "paperlib.py"
+import paperlib
 CAP = re.compile(r"^\s*(fig\.?|figure|table|tab\.)\s*([0-9]+[a-z]?|[ivx]+)\s*[:.|]?", re.I)
 HEAD = re.compile(r"^\s*((\d+(\.\d+)*\.?)|([IVX]+\.)|appendix\s+[a-z]?)\s+[A-Z][^\n]{2,80}$|^(abstract|introduction|related work|background|method(s|ology)?|experiments?|results|discussion|conclusions?|limitations|references|acknowledg(e)?ments)\s*$", re.I)
 
@@ -273,10 +273,12 @@ def read(path, mode="outline", **a):
 
 
 # ---------------- the shared paper library ----------------
-def _paperlib(*args):
-    r = subprocess.run([sys.executable, str(PAPERLIB), *args], capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", timeout=300, env=dict(os.environ, PYTHONIOENCODING="utf-8", PAPERLIB_DIR=str(LIB)))
-    return (r.stdout + r.stderr).strip()
+def _library_missing():
+    """i078: a clear warning instead of silently writing into a new empty folder."""
+    if Path(LIB).is_dir():
+        return ""
+    return (f"Paper library folder not found: {LIB}. Nothing was saved, moved or deleted. "
+            "Create that folder or choose your existing library in Settings > Paper library.")
 
 
 def library_add(rec, model=""):
@@ -289,23 +291,31 @@ def library_add(rec, model=""):
     keep["tags"] = list(dict.fromkeys(list(keep["tags"]) + ["local-agent"]))
     keep["projects"] = list(dict.fromkeys((rec.get("projects") or []) + ["local-research-bridge"]))
     keep["notes"] = (keep.get("notes", "") + f" Added by the local agent ({model}) in Local Research Bridge.").strip()
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
-        json.dump(keep, f, ensure_ascii=False)
-    try:
-        return _paperlib("add", "--json", "@" + f.name)
-    finally:
-        os.unlink(f.name)
+    missing = _library_missing()
+    if missing:
+        return missing
+    with paperlib.Lock(paperlib.db_path(LIB)):
+        papers = paperlib.load(LIB)
+        status, r = paperlib.add_record(papers, keep)
+        paperlib.save(papers, LIB)
+    return f"{status}: [{r.get('id', '')}] {r.get('title', '')} ({len(papers)} papers in {LIB})"
 
 
 def library_search(q):
-    return _paperlib("search", *q.split())[:6000]
+    missing = _library_missing()
+    if missing:
+        return missing
+    hits = paperlib.search(q, LIB)
+    return ("\n".join(f"[{r.get('id', '')}] {r.get('title', '')} ({r.get('year', '')})"
+                      + (f"\n   {str(r['summary'])[:300]}" if r.get("summary") else "") for r in hits)
+            or "No papers match.")[:6000]
 
 
 TOOLS = [
     {"type": "function", "function": {"name": "paper_reader", "description": "Read a PDF the way a careful researcher does. mode: outline (sections and pages; start here), section (name), pages (start, count), figures (all figure/table captions with page and the sentences citing them: facts often live here), tables (all table rows, every page), table_view (ONE table by number or a word from its caption: caption + page + rebuilt rows in a single call - use it for a specific 'Table N' instead of figures then tables), find (term: every passage with that word or number, with page - it also checks rebuilt table rows and reports 'TABLE HIT' so a value that is only in a table needs no extra call; use it to check a quote or value before stating it). path = a PDF path (from search_papers/read_paper results, the library's pdfs folder, or an added folder) or a library id, arXiv id or DOI.",
       "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "mode": {"type": "string", "enum": ["outline", "section", "pages", "figures", "tables", "table_view", "find"]},
                     "name": {"type": "string"}, "start": {"type": "integer"}, "count": {"type": "integer"}, "term": {"type": "string"}}, "required": ["path"]}}},
-    {"type": "function", "function": {"name": "library_add", "description": "Save a paper to the shared paper library (the same library Claude uses). Only after you have read it: summary = one paragraph in your own words of what the paper says; findings = short statements the paper itself makes (no inventions). Include arxiv or doi when known, the PDF path if downloaded, tags (lower-case topics) and a note on why it matters. Search the library first to avoid duplicates (adding again merges).",
+    {"type": "function", "function": {"name": "library_add", "description": "Save a paper to the shared paper library (the same library Muse and other MCP clients use). Only after you have read it: summary = one paragraph in your own words of what the paper says; findings = short statements the paper itself makes (no inventions). Include arxiv or doi when known, the PDF path if downloaded, tags (lower-case topics) and a note on why it matters. Search the library first to avoid duplicates (adding again merges).",
      "parameters": {"type": "object", "properties": {"title": {"type": "string"}, "authors": {"type": "array", "items": {"type": "string"}}, "year": {"type": "string"},
                     "venue": {"type": "string"}, "doi": {"type": "string"}, "arxiv": {"type": "string"}, "urls": {"type": "array", "items": {"type": "string"}},
                     "pdf_paths": {"type": "array", "items": {"type": "string"}}, "summary": {"type": "string"}, "findings": {"type": "array", "items": {"type": "string"}},

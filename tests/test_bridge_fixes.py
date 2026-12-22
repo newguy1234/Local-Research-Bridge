@@ -4,7 +4,13 @@
 3. a running background task stops when asked, recorded as 'stopped';
 4. paper_reader without a path explains what it needs."""
 import json
+import os
 import sys
+import tempfile
+os.environ["BRIDGE_NO_WAKE"] = "1"  # i049: never touch the real Windows wake task
+_TMP = tempfile.mkdtemp()
+os.environ["BRIDGE_TASKS_FILE"] = _TMP + "/tasks.json"
+os.environ["BRIDGE_TASK_RESULTS"] = _TMP + "/results"
 import threading
 import time
 from pathlib import Path
@@ -26,8 +32,11 @@ class Fake:
         pass
 
 
-def setup(fake_open):
+def setup(fake_open, gpu_mb=24000):
     app.ollama_open = fake_open
+    # the machine is fake too: a switch is refused when the new model does not fit (vram_admission), so without this the
+    # result depended on the real card (0 MB free on CI, or whatever a running job leaves free on a PC)
+    app.free_gpu_mb = lambda: gpu_mb
     app.place_wait = lambda *a, **k: True
     app.max_fit_ctx = lambda m: 16384
     app.on_gpu = lambda m: True
@@ -79,6 +88,26 @@ def test_switch_model_when_stuck():
     assert "Answer from the second model." in "".join(e["text"] for e in ev if e["type"] == "token")
 
 
+def test_no_switch_when_the_other_model_does_not_fit():
+    asked = []
+
+    def fake(req, timeout=None):
+        asked.append(req["model"])
+        if req.get("tools"):
+            return Fake([{"message": {"content": "", "tool_calls": [{"function": {"name": "search_papers", "arguments": {"query": "x"}}}]}}, {"done": True}])
+        return Fake([{"message": {"content": "Answer from the first model."}}, {"done": True}])
+    setup(fake, gpu_mb=4000)
+    real = app.run_tool
+    app.run_tool = lambda n, a, o: "same result"
+    try:
+        ev = run_chat()
+    finally:
+        app.run_tool = real
+    assert set(asked) == {"qwen3.8:27b"}, asked
+    assert any("not switching: gemma4-31b" in e.get("text", "") for e in ev)  # says why
+    assert "Answer from the first model." in "".join(e["text"] for e in ev if e["type"] == "token")  # and still answers
+
+
 def test_task_stop():
     class FakeApp:
         def chat(self, body, emit):
@@ -91,8 +120,15 @@ def test_task_stop():
 
         def free_gpu_mb(self):
             return 99999
-    tasks_file = tasks.TASKS if hasattr(tasks, "TASKS") else None
-    t = tasks.add("stop test", "in 9h", prompt="count", device="cpu")
+    assert str(tasks.FILE).startswith(_TMP), tasks.FILE  # i049 temp isolation
+    calls = []
+    real_run = tasks.subprocess.run
+    tasks.subprocess.run = lambda *a, **k: calls.append(a)  # schtasks must never run
+    try:
+        t = tasks.add("stop test", "in 9h", prompt="count", device="cpu")
+    finally:
+        tasks.subprocess.run = real_run
+    assert not calls, f"timer test touched the real wake task: {calls}"
     try:
         cls = next(v for v in vars(tasks).values() if isinstance(v, type) and hasattr(v, "run") and hasattr(v, "tick"))
         w = cls.__new__(cls)
@@ -108,7 +144,6 @@ def test_task_stop():
         Path(x["runs"][-1]["result"]).unlink(missing_ok=True)
     finally:
         tasks.cancel(t["id"])
-    _ = tasks_file
 
 
 def test_paper_reader_needs_path():

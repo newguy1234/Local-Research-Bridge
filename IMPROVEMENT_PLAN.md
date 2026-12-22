@@ -18,7 +18,7 @@
 - **Stop buttons:**
   - a ■ Stop button in the input box while the agent works (same as Esc);
   - ■ Stop on a running background task, recorded as "stopped".
-- **Transcript in the style of Claude's app:**
+- **Chat transcript:**
   - thinking and tool steps grouped in one card that collapses when the answer starts;
   - each step shows ✓/✗, line count and time, and expands to show its arguments and result;
   - answers rendered as markdown (tables, code with Copy);
@@ -62,5 +62,5 @@
   3. The supervisor keeps the change only if all tests pass and the benchmark is no worse.
 
 **4. MCP.**
-- Register the server in Claude Code: one command in `MCP.md`, needs your OK.
+- Register the server in Muse / other MCP clients: see `MCP.md`.
 - Optionally register it in LM Studio or Open WebUI.

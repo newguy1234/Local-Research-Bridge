@@ -14,8 +14,12 @@ import rag
 import app
 from pathlib import Path
 
-PDF = Path(os.path.expanduser("~/OneDrive/ClaudePaperLibrary/pdfs/arxiv_2211.17192.pdf"))
-assert PDF.exists(), "expected the speculative decoding PDF in the shared library"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixtures_sample import sample_library  # i050: generated sample library
+import tempfile as _tf
+_LIB, PDF = sample_library()
+rag.LIBRARY = _LIB
+rag.INDEX_DIR = Path(_tf.mkdtemp())  # i049: never the real index/
 # The tool output normalises paths to POSIX form; accept either separator.
 PDF_STR = PDF.as_posix()
 PDF_ALT = str(PDF)

@@ -7,7 +7,9 @@ want={'text_tokens','est_tokens','checkpoint_compact','fit_history','shrink_hist
 nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in want]
 consts=[n for n in tree.body if isinstance(n,ast.Assign) and getattr(n.targets[0],'id','') in ('CHECKPOINT_MARK','CHECKPOINT_STUB','CJK_CHARS')]
 mod=ast.Module(body=consts+nodes,type_ignores=[])
-ns={'re':re,'json':__import__('json'),'os':__import__('os')}
+import pathlib as _pl; sys.path.insert(0,'.')
+import integrity as _integrity  # checkpoint_compact now verifies via integrity
+ns={'re':re,'json':__import__('json'),'os':__import__('os'),'integrity':_integrity}
 exec(compile(mod,'app-extract','exec'),ns)
 fit,est=ns['fit_history'],ns['est_tokens']
 make_tools=lambda:[{"type":"function","function":{"name":f"t{i}","description":"x"*800,"parameters":{"type":"object","properties":{}}}} for i in range(30)]

@@ -1,6 +1,6 @@
 """Graph of the shared paper library ("library space").
 
-build()   reads ClaudePaperLibrary/papers.jsonl and writes into the knowledge graph (source="library"):
+build()   reads <paper library>/papers.jsonl and writes into the knowledge graph (source="library"):
           topic nodes (tags used by >= 2 papers, evidence tags left out), project nodes, paper nodes,
           edges paper -about-> topic, paper -used_in-> project, topic -co_occurs-> topic (weight in evidence).
           Also writes data/library_map.html: a standalone map of the topics (size = papers, links = shared papers).

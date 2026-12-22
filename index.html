@@ -2,14 +2,32 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Local Research Bridge</title>
+<title>Foliowick — a local research bridge</title>
+<link rel="icon" type="image/png" href="/assets/muse-192.png?v=4">
+<link rel="shortcut icon" href="/muse.ico?v=4">
 <style>
-  :root { --bg:#1a1a19; --panel:#232321; --line:#3a3a37; --ink:#e8e6e1; --dim:#9b9a95; --faint:#6e6d68; --accent:#d97757; --ok:#7fb77e; --err:#e06c6c; --tool:#8fb3d9; }
+  :root { --bg:#1a1a19; --panel:#232321; --line:#3a3a37; --ink:#e8e6e1; --dim:#9b9a95; --faint:#6e6d68; --accent:#c94f42; --ok:#7fb77e; --err:#e06c6c; --tool:#8fb3d9; }
   * { box-sizing:border-box; }
   html, body { height:100%; }
   body { margin:0; background:var(--bg); color:var(--ink); font:13.5px/1.55 "Cascadia Mono", "Cascadia Code", Consolas, "SF Mono", monospace; display:flex; flex-direction:column; }
   header { display:flex; align-items:center; gap:18px; padding:8px 16px; border-bottom:1px solid var(--line); }
-  header .brand { color:var(--accent); font-weight:bold; }
+  header .brand { color:var(--accent); font-weight:bold; display:inline-flex; align-items:center; gap:8px; white-space:nowrap; }
+  .brand img { display:block; flex:0 0 30px; width:30px; height:30px; min-width:30px; max-width:30px; aspect-ratio:1/1; border-radius:50%; object-fit:cover; object-position:center; overflow:hidden; background:#fff; }
+  /* Muse mascot: side dude mirrors goal/training/chat state */
+  #museMascot { display:flex; gap:10px; align-items:center; padding:10px; border-bottom:1px solid var(--line); background:linear-gradient(180deg,#2a2320,var(--panel)); }
+  #museMascot .dude { position:relative; flex:0 0 64px; width:64px; height:64px; min-width:64px; max-width:64px; aspect-ratio:1/1; }
+  #museMascot img { display:block; width:64px; height:64px; min-width:64px; max-width:64px; min-height:64px; max-height:64px; aspect-ratio:1/1; border-radius:50%; object-fit:cover; object-position:center; overflow:hidden; background:#fff; border:2px solid var(--line); }
+  #museMascot.working img { animation:museBob .7s ease-in-out infinite alternate; border-color:var(--accent); }
+  #museMascot.waiting img { animation:museBob 1.6s ease-in-out infinite alternate; border-color:#e9c48a; }
+  #museMascot .dot { position:absolute; right:1px; bottom:3px; width:13px; height:13px; border-radius:50%; background:var(--ok); border:2px solid var(--panel); }
+  #museMascot.working .dot { background:var(--accent); animation:blink .8s infinite; }
+  #museMascot.waiting .dot { background:#e9c48a; animation:blink 1.4s infinite; }
+  #museMascot .who { font-weight:bold; color:var(--ink); }
+  #museMascot .what { color:var(--dim); font-size:12px; line-height:1.35; }
+  #museMascot.working .what::after { content:""; animation:museDots 1.2s steps(4) infinite; }
+  @keyframes museBob { from { transform:translateY(0) rotate(-2deg); } to { transform:translateY(-5px) rotate(2deg); } }
+  @keyframes museDots { 0%{content:""} 25%{content:"."} 50%{content:".."} 75%{content:"..."} }
+  @media (prefers-reduced-motion: reduce) { #museMascot img, #museMascot .dot { animation:none !important; } }
   nav button { background:none; border:0; color:var(--dim); font:inherit; padding:4px 8px; cursor:pointer; border-radius:4px; }
   nav button.on { color:var(--ink); background:var(--panel); }
   header .right { margin-left:auto; color:var(--faint); font-size:12px; }
@@ -27,14 +45,14 @@
   .t .n { color:var(--tool); font-weight:bold; }
   details.r { margin:0 0 4px 2ch; color:var(--dim); white-space:pre-wrap; }
   details.r summary { list-style:none; cursor:pointer; } details.r summary::before { content:"⎿  "; color:var(--faint); }
-  /* --- transcript, Claude-app style --- */
+  /* --- transcript --- */
   #log { font:14.5px/1.62 ui-sans-serif, system-ui, "Segoe UI", -apple-system, sans-serif; }
   #log .meta, #log .ph, #log .fb { font-family:"Cascadia Mono", Consolas, monospace; }
   .u { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:8px 14px; margin:22px 0 12px auto; width:fit-content; max-width:82%; color:var(--ink); }
   .u::before { content:none; }
   details.th { margin:8px 0; color:var(--dim); }
   details.th > summary { cursor:pointer; list-style:none; display:inline-flex; gap:7px; align-items:center; font-size:13.5px; color:var(--dim); user-select:none; }
-  details.th > summary::before { content:"✻"; color:var(--accent); }
+  details.th > summary::before { content:"◆"; color:var(--accent); }
   details.th > summary::after { content:"›"; display:inline-block; transition:transform .15s; color:var(--faint); }
   details.th[open] > summary::after { transform:rotate(90deg); }
   details.th > summary:hover { color:var(--ink); }
@@ -115,6 +133,9 @@
   #approveBanner.on { display:block; }
   #approveBanner .ap { background:var(--panel); margin:4px 0; }
   #apBadge { color:var(--accent); font-weight:bold; }
+  #restartBanner { display:none; position:sticky; top:0; z-index:49; background:#2a2417;
+    border-bottom:2px solid var(--accent); padding:8px 16px; }
+  #restartBanner.on { display:block; }
   .fb { margin:0 0 6px 2ch; font-size:12px; color:var(--faint); } .fb span { cursor:pointer; margin-right:10px; } .fb span:hover { color:var(--accent); }
   .ph { color:var(--accent); margin:10px 0 2px; } .ph::before { content:"── "; }
   #attach { margin:0 20px 4px; font-size:12px; color:var(--dim); } #attach span { border:1px solid var(--line); border-radius:4px; padding:0 6px; margin-right:6px; cursor:pointer; }
@@ -170,7 +191,7 @@
 .gwf{width:100%;max-width:980px;height:auto;margin:6px 0 2px}
 .gwf .n rect{fill:var(--panel,#232321);stroke:var(--line,#3a3a37);stroke-width:1.2;rx:8}
 .gwf .n text{fill:var(--fg,#ddd);font:12px system-ui;text-anchor:middle;dominant-baseline:middle}
-.gwf .n.on rect{stroke:var(--accent,#d97757);stroke-width:2.6;fill:color-mix(in srgb,var(--accent,#d97757) 18%,transparent)}
+.gwf .n.on rect{stroke:var(--accent,#c94f42);stroke-width:2.6;fill:color-mix(in srgb,var(--accent,#c94f42) 18%,transparent)}
 .gwf .n.on text{font-weight:600}
 .gwf .n.won rect{stroke:#6c9;fill:color-mix(in srgb,#6c9 18%,transparent)}
 .gwf path{fill:none;stroke:var(--line,#555);stroke-width:1.3;marker-end:url(#gar)}
@@ -180,37 +201,38 @@
 .gchk{margin:3px 0}.gchk code{font-size:11.5px}
 .gd-cards{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}.gd-card{border:1px solid #3a3a37;border-radius:8px;padding:6px 10px;min-width:110px}
 .gd-card b{display:block;font-size:17px}.gd-bar{height:10px;background:#2c2c2a;border-radius:5px;overflow:hidden;margin:4px 0}
-.gd-bar i{display:block;height:100%;background:#d97757}.gd-kan{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin:6px 0}
+.gd-bar i{display:block;height:100%;background:#c94f42}.gd-kan{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin:6px 0}
 .gd-col{border:1px solid #3a3a37;border-radius:8px;padding:4px 6px;min-height:40px}.gd-col h4{margin:2px 0 4px;font-size:12px;opacity:.8}
 .gd-t{background:#262624;border-radius:6px;padding:3px 6px;margin:3px 0;font-size:12px}.gd-t.v{border-left:3px solid #5b9a5b}
-.gd-alert{border:1px solid #d97757;border-radius:8px;padding:8px;margin:6px 0}.gd-tpl{display:grid;grid-template-columns:1fr 1fr;gap:4px 16px;font-size:12.5px}
+.gd-alert{border:1px solid #c94f42;border-radius:8px;padding:8px;margin:6px 0}.gd-tpl{display:grid;grid-template-columns:1fr 1fr;gap:4px 16px;font-size:12.5px}
 .gd-it{cursor:pointer}.gd-it:hover{background:#262624}
 .gedit textarea{width:100%;min-height:44px}
 </style>
 </head>
 <body>
 <header>
-  <span class="brand">✻ Local Research Bridge</span>
+  <span class="brand"><img src="/assets/muse.png?v=4" width="30" height="30" alt="Musey">Foliowick</span>
   <nav id="tabs">
-    <button data-v="chatView" class="on">Chat<span id="apBadge"></span></button><button data-v="libView">Library</button><button data-v="atlasView">Paper Atlas</button><button data-v="agentView">Skills &amp; Harnesses</button><button data-v="kgView">Knowledge</button><button data-v="goalView">Goals</button><button data-v="taskView">Timers</button><button data-v="ctxView">Context &amp; Memory</button><button data-v="modelView">Models<span id="dlBadge" class="k"></span></button><button data-v="impView">Improve</button><button data-v="setView">Settings</button>
+    <button data-v="chatView" class="on">Chat<span id="apBadge"></span></button><button data-v="libView">Library</button><button data-v="atlasView">Paper Atlas</button><button data-v="agentView">Skills &amp; Harnesses</button><button data-v="kgView">Knowledge</button><button data-v="goalView">Goals</button><button data-v="taskView">Timers</button><button data-v="ctxView">Context &amp; Memory</button><button data-v="modelView">Models<span id="dlBadge" class="k"></span></button><button data-v="netView">Network</button><button data-v="impView">Improve</button><button data-v="setView">Settings</button>
   </nav>
   <span class="right" id="hdr"></span>
   <button id="panelToggle" title="Toggle side panel (project files, apps, browser, tasks)" onclick="togglePanel()">☰</button>
 </header>
 <div id="approveBanner" role="alert"></div>
+<div id="restartBanner" role="alert"></div>
 
 <div id="mainWrap">
 <div id="views">
 
 <section id="chatView" class="view on">
   <div id="log"><div class="wrap" id="logw">
-    <div class="welcome"><b>✻ Welcome to Local Research Bridge</b><br>
+    <div class="welcome"><b><img src="/assets/muse.png?v=4" alt="Muse" width="28" height="28" style="display:inline-block;width:28px;height:28px;min-width:28px;max-width:28px;aspect-ratio:1/1;border-radius:50%;object-fit:cover;object-position:center;overflow:hidden;vertical-align:-8px;background:#fff"> Welcome to Foliowick</b><br>
       <span class="k">Local Ollama models with your paper library, Paper Atlas, your folders and MCP tools.<br>
       /help for commands · Enter to send · Shift+Enter for a new line · claims are cited by paper id or file</span></div>
   </div></div>
   <div id="suggest"></div><div id="attach"></div>
   <div class="inputbox"><span>&gt;</span><textarea id="q" rows="1" placeholder="Ask about your papers or projects, or type / for commands (drop files here to attach)"></textarea><span class="tg k" title="attach files" onclick="$('fileIn').click()" style="cursor:pointer">📎</span><input type="file" id="fileIn" multiple style="display:none"><button id="stopBtn" class="stopb" title="Stop (Esc)" onclick="stopChat()">■ Stop</button></div>
-  <div class="foot"><span>model <select id="fModel" class="fs"></select><span id="fWarm" class="k"></span></span><span>run on <select id="fDev" class="fs"><option value="auto">auto</option><option value="cpu">cpu</option><option value="gpu">gpu</option></select></span><span>context <select id="fCtx" class="fs" title="auto: sized to the conversation, grows as it grows"><option>auto</option><option>4096</option><option>8192</option><option>16384</option><option>32768</option><option>65536</option></select></span><span>project <select id="fProj" class="fs" title="the agent may write only in this project's folder (plus the paper library and its own app folder)"></select></span><span>level <select id="fLevel" class="fs" title="lean: retrieve once, answer once · standard · deep: think, read ≥3 sources, check premises · exhaustive: read ≥6, then self-review"><option>lean</option><option>standard</option><option>deep</option><option>exhaustive</option></select></span><span>language <select id="fLang" class="fs" title="auto: reply in the language you write in (Mandarin, Cantonese or English)"><option value="auto">auto</option><option value="en">English</option><option value="zh-Hans">普通话 (简体)</option><option value="zh-Hant">普通話 (繁體)</option><option value="yue">粵語 Cantonese</option></select></span><span>mode <select id="fMode" class="fs" title="manual: approve every file edit and command · auto: run without asking (deleting, pushing, resetting and forcing are still asked)"><option value="manual">manual</option><option value="auto">auto</option></select></span><span>think <b id="fThink" class="tg"></b></span><span>tools <b id="fTools" class="tg"></b></span><span>code <b id="fCode" class="tg"></b></span><span>browser <b id="fBrowser" class="tg"></b></span><span>claude <b id="fClaude" class="tg"></b></span><span id="fSkills" class="k"></span><span id="fBusy"></span></div>
+  <div class="foot"><span>model <select id="fModel" class="fs"></select><span id="fWarm" class="k"></span></span><span>run on <select id="fDev" class="fs"><option value="auto">auto</option><option value="cpu">cpu</option><option value="gpu">gpu</option></select></span><span>context <select id="fCtx" class="fs" title="auto: sized to the conversation, grows as it grows"><option>auto</option><option>4096</option><option>8192</option><option>16384</option><option>32768</option><option>65536</option></select></span><span>project <select id="fProj" class="fs" title="the agent may write only in this project's folder (plus the paper library and its own app folder)"></select></span><span>level <select id="fLevel" class="fs" title="lean: retrieve once, answer once · standard · deep: think, read ≥3 sources, check premises · exhaustive: read ≥6, then self-review"><option>lean</option><option>standard</option><option>deep</option><option>exhaustive</option></select></span><span>language <select id="fLang" class="fs" title="auto: reply in the language you write in (Mandarin, Cantonese or English)"><option value="auto">auto</option><option value="en">English</option><option value="zh-Hans">普通话 (简体)</option><option value="zh-Hant">普通話 (繁體)</option><option value="yue">粵語 Cantonese</option></select></span><span>mode <select id="fMode" class="fs" title="manual: approve every file edit and command · auto: run without asking (deleting, pushing, resetting and forcing are still asked)"><option value="manual">manual</option><option value="auto">auto</option></select></span><span>think <b id="fThink" class="tg"></b></span><span>tools <b id="fTools" class="tg"></b></span><span>code <b id="fCode" class="tg"></b></span><span>browser <b id="fBrowser" class="tg"></b></span><span id="fSkills" class="k"></span><span id="fBusy"></span></div>
 </section>
 
 <section id="libView" class="view"><div class="wrap">
@@ -224,7 +246,7 @@
 <section id="atlasView" class="view"><div class="wrap">
   <div class="row"><input id="atQ" type="text" style="flex:1" placeholder="Search OpenAlex, arXiv and Semantic Scholar"><input id="atYear" type="number" placeholder="from year" style="width:110px">
     <select id="atScope"><option value="cs_methods">CS methods</option><option value="cs_applied">CS applied across fields</option></select><button class="b" onclick="atSearch()">Search</button></div>
-  <div class="k">New PDFs are saved to the paper library's OneDrive folder (pdfs\atlas). Only provider-listed open-access PDFs are downloaded.</div>
+  <div class="k">New PDFs are saved to the paper library folder (pdfs/atlas). Only provider-listed open-access PDFs are downloaded.</div>
   <div id="atOut"></div>
   <h3>Collections</h3><div id="atCols"></div>
 </div></section>
@@ -235,7 +257,7 @@
   <h3>Skills <span class="k">(tick to keep a skill active in every message; the model can also load any skill itself with use_skill)</span></h3>
   <div class="row"><input id="skQ" type="text" style="flex:1" placeholder="filter skills"></div>
   <div id="skList"></div>
-  <div class="k">Add your own: a folder with a SKILL.md (front matter: name, description) in the app's skills folder or ~/.claude/skills, or list more folders in skills_paths.json.</div>
+  <div class="k">Add your own: a folder with a SKILL.md (front matter: name, description) in the app's skills folder, or list more folders (for example your Muse skills folder) in skills_paths.json.</div>
 </div></section>
 
 <section id="kgView" class="view"><div class="wrap" style="max-width:1300px">
@@ -274,6 +296,24 @@
   <div class="row"><button class="b" onclick="tAdd()">Schedule</button><span id="tMsg" class="k"></span></div>
   <div class="k">While the app is open, due tasks run in the background. If it is closed, a Windows scheduled task ("LocalResearchBridge wake") starts it at the next due time, without a window. Results are saved in data/task_results. A training job on the GPU keeps priority: tasks wait for free memory.</div>
   <h3>Scheduled</h3><div id="tList"></div>
+</div></section>
+
+<section id="netView" class="view"><div class="wrap">
+  <h3>Foliowick Network <span class="k">peer-to-peer between Foliowick apps — opt-in, off by default, nothing shared automatically</span></h3>
+  <div class="k">Like a Muse Network for your own machines/friends: invite codes, identity fingerprint, encrypted messages, per-peer sharing rules and approvals. LAN/manual-code only in this version — no internet relay, no account, and peers can never read your library, chats, notes or goals.</div>
+  <div class="row"><label><input type="checkbox" id="netOn" onchange="netEnable(this.checked)"> Enable peer network (opens LAN port 8795 + discovery 8796 while on)</label><span id="netMsg" class="k"></span></div>
+  <div id="netId" class="k"></div>
+  <h3>Invite someone</h3>
+  <div class="row"><input id="netName" type="text" placeholder="your display name" style="flex:1"><button class="b" onclick="netInvite()">Create invite code</button></div>
+  <div class="row"><textarea id="netCode" class="big" style="min-height:54px" placeholder="invite code appears here — send it to your peer like a password; single-use, expires in 24h"></textarea></div>
+  <h3>Join with a code</h3>
+  <div class="row"><textarea id="netJoin" class="big" style="min-height:54px" placeholder="paste their invite code"></textarea></div>
+  <div class="row"><button class="b" onclick="netJoinGo()">Join</button><span class="k">They must approve you, and both sides must switch on “messages” before anything can be sent.</span></div>
+  <h3>Pending approvals</h3><div id="netPending" class="k">None.</div>
+  <h3>Peers &amp; sharing rules</h3><div id="netPeers" class="k">No peers yet.</div>
+  <h3>Discovered on LAN</h3><div id="netDisc" class="k">None (discovery only announces name/id/port).</div>
+  <h3>Messages</h3><div id="netMsgs" class="k">No messages.</div>
+  <div class="row"><select id="netTo"></select><input id="netText" type="text" placeholder="message" style="flex:1"><button class="b" onclick="netSend()">Send encrypted</button></div>
 </div></section>
 
 <section id="ctxView" class="view"><div class="wrap">
@@ -326,9 +366,15 @@
   <div class="row"><button class="b" onclick="gitPreview()">Preview push to GitHub</button><span id="gitMsg" class="k"></span></div>
   <div class="row"><label><input type="checkbox" id="gitAuto" onchange="localStorage.lrbGitAuto=this.checked?'1':''"> allow Muse to push app updates without asking when preview is clean</label></div>
   <div class="k">Unattended push still runs the same privacy preview first and is blocked by any private-file warning; it only skips the second click.</div>
+  <div class="row"><input id="gitSlug" type="text" placeholder="AI session task, e.g. tests-git" style="flex:1"><button class="b" onclick="gitSessionBranch()">Start AI session branch</button></div>
+  <div class="k">Each AI session works on its own <span class="tag">ai/YYYYMMDD-task</span> branch, never directly on main; Preview push publishes that branch for review and merge. See <span class="tag">docs/AI_SESSIONS.md</span>.</div>
   <div id="gitPreview" class="k"></div>
   <div class="row" id="gitConfirmRow" style="display:none"><input id="gitCommitMsg" type="text" value="App update" maxlength="200" style="flex:1"><button class="b" onclick="gitPublish()">Confirm commit + push</button></div>
   <pre id="gitResult" class="k" style="white-space:pre-wrap"></pre>
+  <h3>Backup and restore (private)</h3>
+  <div class="k">One click saves chats, memory, goals, timers and settings into one private zip in <span class="tag">data/backups/</span>. It is never pushed to GitHub. Restoring first saves a pre-restore backup of the current data, so a restore can be undone.</div>
+  <div class="row"><button class="b" onclick="backupCreate()">Back up now</button><button class="b" onclick="backupList()">List backups</button><span id="backupMsg" class="k"></span></div>
+  <div id="backupList" class="k"></div>
   <h3>Ollama KV cache (Glimmer speed/context)</h3>
   <div class="k">Recommended Ollama server settings for a 24 GB card: flash attention on, 8-bit KV cache
     (about half the context memory), one parallel slot. This app does not launch Ollama, so it cannot set
@@ -354,7 +400,7 @@
   <div class="k">OneDrive is limited to the paper library's PDFs.</div>
   <h3>MCP servers</h3><div id="sMcp" class="k"></div>
   <div class="row"><button class="b" onclick="post('/api/mcp/reload').then(()=>setTimeout(status,4000))">Reconnect</button><span class="k">Add servers in mcp_servers.json in the app folder.</span></div>
-  <h3>Claude Code hand-off</h3><div id="sClaude" class="k"></div>
+  <h3>Muse / MCP clients</h3><div class="k">Muse and other MCP clients can use this app's paper library and local models through its MCP server (http://127.0.0.1:8792/mcp while the app runs; see MCP.md). No other agent account is connected.</div>
   <h3>Local browser</h3>
   <div class="k">A separate Edge profile kept on this computer (data/browser_profile). Open it, sign in to the sites you want the model to use (your passwords stay in that profile and Edge's own password manager; the model never types into password fields), then switch "browser" on in the footer.</div>
   <div class="row"><button class="b" onclick="post('/api/browser/open',{url:$('brUrl').value}).then(r=>$('brMsg').textContent=r.text)">Open browser</button><input id="brUrl" type="text" placeholder="https://… (start page)" style="flex:1"><button class="b" onclick="post('/api/browser/close')">Close</button></div><div id="brMsg" class="k"></div>
@@ -363,6 +409,7 @@
 </div><!-- /#views -->
 
 <aside id="side">
+  <div id="museMascot" class="idle" role="status" aria-live="polite"><div class="dude"><img src="/assets/muse.png?v=4" width="64" height="64" alt="Muse, your cute little dude"><span class="dot"></span></div><div><div class="who">Muse</div><div class="what" id="museWhat">idle — ready when you are</div></div></div>
   <div class="ph"><span class="t">Side panel</span><span class="x" onclick="togglePanel()" title="close">×</span></div>
   <div class="body">
     <div class="sec">
@@ -398,7 +445,7 @@
 <script>
 const $ = id => document.getElementById(id), logw = $('logw'), log = $('log');
 const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-const S = Object.assign({model:'muse-glimmer-1.5', device:'auto', ctx:'auto', think:false, tools:true, claude:false, level:'standard', lang:'auto', approval:'manual', code:false, browser:false, skills:[]}, JSON.parse(localStorage.lrb || '{}'));
+const S = Object.assign({model:'muse-glimmer-1.5', device:'auto', ctx:'auto', think:false, tools:true, level:'standard', lang:'auto', approval:'manual', code:false, browser:false, skills:[]}, JSON.parse(localStorage.lrb || '{}'));
 if (!localStorage.lrbV3) { S.model = 'muse-glimmer-1.5'; localStorage.lrbV3 = 1; localStorage.lrb = JSON.stringify(S); }  // switch to Muse Glimmer 1.5 once (the app falls back until it is installed)
 let history = [], busy = false, models = [];
 const save = () => { localStorage.lrb = JSON.stringify(S); foot(); };
@@ -411,9 +458,9 @@ const MODEL_HINTS = {  // hints, not local benchmark scores: run bench_agent.py 
   'gemma4-12b': 'small watcher/critic model',
 };
 const modelHint = m => MODEL_HINTS[Object.keys(MODEL_HINTS).find(k => m.startsWith(k))] || '';
-function foot() { const fm = $('fModel'); if (models.length) fm.innerHTML = models.map(m => `<option ${m===S.model?'selected':''} title="${esc(modelHint(m))}">${esc(m)}</option>`).join(''); else fm.innerHTML = `<option>${esc(S.model)}</option>`; $('fDev').value=S.device; $('fCtx').value=S.ctx; $('fThink').textContent=S.think?'on':'off'; $('fTools').textContent=S.tools?'on':'off'; $('fClaude').textContent=S.claude?'on':'off'; $('fLevel').value=S.level; $('fLang').value=S.lang||'auto'; $('fMode').value=S.approval; $('fCode').textContent=S.code?'on':'off'; $('fBrowser').textContent=S.browser?'on':'off'; $('fSkills').textContent=S.skills.length?'skills: '+S.skills.join(', '):''; }
+function foot() { const fm = $('fModel'); if (models.length) fm.innerHTML = models.map(m => `<option ${m===S.model?'selected':''} title="${esc(modelHint(m))}">${esc(m)}</option>`).join(''); else fm.innerHTML = `<option>${esc(S.model)}</option>`; $('fDev').value=S.device; $('fCtx').value=S.ctx; $('fThink').textContent=S.think?'on':'off'; $('fTools').textContent=S.tools?'on':'off'; $('fLevel').value=S.level; $('fLang').value=S.lang||'auto'; $('fMode').value=S.approval; $('fCode').textContent=S.code?'on':'off'; $('fBrowser').textContent=S.browser?'on':'off'; $('fSkills').textContent=S.skills.length?'skills: '+S.skills.join(', '):''; }
 async function post(url, body={}) { const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)}); return r.json(); }
-document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { document.querySelectorAll('#tabs button,.view').forEach(x => x.classList.remove('on')); b.classList.add('on'); $(b.dataset.v).classList.add('on'); if (b.dataset.v==='libView' && !$('libOut').dataset.done) lib(); if (b.dataset.v==='atlasView') cols(); ({agentView:agents, kgView:() => kgMode(), taskView:tLoad, ctxView:() => { ctxLoad(); pLoad(); }, goalView:gLoad, impView:impLoad})[b.dataset.v]?.(); });
+document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { document.querySelectorAll('#tabs button,.view').forEach(x => x.classList.remove('on')); b.classList.add('on'); $(b.dataset.v).classList.add('on'); if (b.dataset.v==='libView' && !$('libOut').dataset.done) lib(); if (b.dataset.v==='atlasView') cols(); ({agentView:agents, kgView:() => kgMode(), taskView:tLoad, ctxView:() => { ctxLoad(); pLoad(); }, goalView:gLoad, impView:impLoad, netView:netLoad})[b.dataset.v]?.(); });
 function say(html, cls='a') { const d = document.createElement('div'); d.className = cls; d.innerHTML = html; logw.appendChild(d); log.scrollTop = log.scrollHeight; return d; }
 
 function updShow(r) {
@@ -444,31 +491,83 @@ async function gitPreview() { $('gitMsg').textContent = 'checking…'; $('gitRes
     + `<b>Excluded (${r.excluded.length}):</b>` + (r.excluded.map(x => `<div>• ${esc(x.path)} — ${esc(x.reason)}</div>`).join('') || '<div>• none</div>')
     + (r.blocked.length ? `<b>Blocked:</b>` + r.blocked.map(x => `<div>• ${esc(x.path)} — ${esc(x.reason)}</div>`).join('') : '')
     + (r.tracked_private.length ? `<b>Already tracked, matches a private pattern (not changed, not pushed by this button):</b>` + r.tracked_private.map(x => `<div>• ${esc(x.path)}</div>`).join('') : '')
+    + (r.branch_advice ? `<div><b>${esc(r.branch_advice)}</b></div>` : '')
     + `<div>${esc(r.note)}</div>`;
   $('gitConfirmRow').style.display = (!r.blocked.length && (r.include.length || r.ahead)) ? '' : 'none';
   if (!r.include.length && !r.ahead) $('gitMsg').textContent += ' · nothing to commit or push';
   const auto = $('gitAuto'); if (auto) auto.checked = localStorage.lrbGitAuto === '1';
   if (auto && auto.checked && !r.blocked.length && (r.include.length || r.ahead)) { $('gitMsg').textContent += ' · unattended: clean preview, pushing without asking'; gitPublish(); } }
+async function gitSessionBranch() { const r = await post('/api/git/session_branch', {slug: $('gitSlug').value || 'session'});
+  $('gitMsg').textContent = r.ok ? r.message : ('Error: ' + (r.error || 'could not start branch')); }
+async function backupCreate() { $('backupMsg').textContent = 'backing up…';
+  const ui_state = {history, settings: S, local: {lrb: localStorage.lrb || '', lrbGitAuto: localStorage.lrbGitAuto || ''}};
+  const r = await post('/api/backup/create', {ui_state});
+  $('backupMsg').textContent = r.ok ? r.message : ('Error: ' + (r.error || 'backup failed')); backupList(); }
+async function backupList() { const r = await post('/api/backup/list', {});
+  $('backupList').innerHTML = (r.backups || []).map(b => `<div>• ${esc(b.name)} · ${Math.round(b.bytes/1024)} KB · ${esc(b.modified)} <button class="b" onclick="backupVerify('${esc(b.name)}')">Verify</button><button class="b" onclick="backupRestore('${esc(b.name)}')">Restore</button></div>`).join('') || '<div>• no backups yet</div>'; }
+async function backupVerify(name) { $('backupMsg').textContent = 'verifying checksums…';
+  const r = await post('/api/backup/verify', {name});
+  $('backupMsg').textContent = r.ok ? r.message : ('Error: ' + (r.error || 'verification failed')); }
+async function backupRestore(name) { if (!confirm('Restore ' + name + '? Current data is backed up first (pre-restore).')) return;
+  $('backupMsg').textContent = 'restoring…';
+  const r = await post('/api/backup/restore', {name});
+  if (!r.ok) { $('backupMsg').textContent = 'Error: ' + (r.error || 'restore failed'); return; }
+  if (r.ui_state) { if (r.ui_state.history) history = r.ui_state.history;
+    if (r.ui_state.local?.lrb) localStorage.lrb = r.ui_state.local.lrb;
+    if (r.ui_state.local?.lrbGitAuto !== undefined) localStorage.lrbGitAuto = r.ui_state.local.lrbGitAuto; }
+  $('backupMsg').textContent = r.message + ' Reloading…'; setTimeout(() => location.reload(), 1500); }
 async function gitPublish() { $('gitMsg').textContent = 'committing + pushing…';
   const r = await post('/api/git/publish', {message: $('gitCommitMsg').value});
   $('gitResult').textContent = r.ok ? (r.message || 'done') : ('Error: ' + (r.error || 'push failed'));
   $('gitMsg').textContent = r.ok ? 'done' : 'failed — nothing was force-pushed';
   if (r.ok) { $('gitConfirmRow').style.display = 'none'; gitPreview(); } }
 setTimeout(() => fetch('/api/update/status').then(r => r.json()).then(r => { updShow(r); if (r.behind) say(`An update is available (${r.behind} new commit${r.behind>1?'s':''}). Settings → Updates installs it.`, 'meta'); }).catch(() => {}), 4000);
+async function waitRestart(timeoutMs = 20000, reloadOnTimeout = true) {  // i109/i110: poll liveness, reload as soon as the new process answers
+  const prev = window._boot;
+  window._restartWaitUntil = Math.max(window._restartWaitUntil || 0, Date.now() + timeoutMs);
+  if (window._waitingRestart) return;  // one loop; a later call only extends its deadline
+  window._waitingRestart = true;
+  const t0 = Date.now();
+  try {
+    while (Date.now() < window._restartWaitUntil) {
+      await new Promise(r => setTimeout(r, 250));
+      try { const h = await (await fetch('/api/health')).json();
+        if (h.ok && (prev === undefined ? Date.now() - t0 > 600 : h.boot_time !== prev)) { location.reload(); return; } } catch (e) {}
+    }
+  } finally { window._waitingRestart = false; }
+  if (reloadOnTimeout) location.reload();  // deferred: status() reloads on the eventual boot change instead
+}
+async function restartNow() {  // i110: banner button -- same wait/reload as the /restart command
+  try { const r = await post('/api/restart');
+    if (r.boot_time !== undefined && window._boot === undefined) window._boot = r.boot_time;
+    if (r.deferred) { alert(r.deferred); waitRestart(30 * 60 * 1000, false); }  // chats may run a while
+    else waitRestart();
+  } catch (e) { waitRestart(); }  // process may already be going down
+}
 async function status() {
-  let s; try { s = await (await fetch('/api/status')).json(); } catch (e) { $('hdr').textContent = 'app restarting…'; setTimeout(status, 5000); return; }
-  models = s.models.map(m => m.name); if (models.length && !models.includes(S.model)) { S.model = models[0]; localStorage.lrb = JSON.stringify(S); } foot();
+  let s; try { s = await (await fetch('/api/status')).json(); } catch (e) { $('hdr').textContent = 'app restarting…'; setTimeout(status, 750); return; }
+  if (window._boot !== undefined && s.boot_time !== undefined && s.boot_time !== window._boot && !window._bootReloaded) {
+    window._bootReloaded = true; location.reload(); return; }  // i110: restarted under us -- drop the stale page/banner once
+  window._boot = s.boot_time; models = s.models.map(m => m.name); if (models.length && !models.includes(S.model)) { S.model = models[0]; localStorage.lrb = JSON.stringify(S); } foot();
+  const _rb = $('restartBanner'); if (_rb) { const rn = s.restart_needed || {};
+    _rb.classList.toggle('on', !!(rn.needed || rn.reload_needed));
+    _rb.innerHTML = rn.needed ? '<b>⟳ ' + esc(rn.message) + '</b> <button class="b" onclick="restartNow()">Restart now (waits for chats; do not restart mid-goal-round)</button>'
+      : (rn.reload_needed ? '<b>⟳ ' + esc((rn.reload_files || ['index.html']).join(', ')) + ' changed on disk; it is served live, so no restart is needed.</b> <button class="b" onclick="location.reload()">Reload page</button>' : ''); }
   $('hdr').textContent = s.ollama_error ? 'Ollama not reachable' : `${s.models.length} models · GPU free ${(s.free_gpu_mb/1024).toFixed(1)} GB` + ((s.active_goals||[]).length ? ' · goal worker: ' + s.active_goals.map(g => `${g.model} (round ${g.round})`).join(', ') : '') + (s.loaded.length ? ' · loaded: ' + s.loaded.map(m => m.name + (m.gpu?' (GPU)':' (CPU)')).join(', ') : '');
+  { const gs=s.active_goals||[], ap=(s.approvals||[]).length, mm=$('museMascot'), mw=$('museWhat');
+    if (mm && mw) { const working = busy || gs.some(g=>['running','waiting_job','queued'].includes(g.status));
+      mm.className = ap ? 'waiting' : working ? 'working' : 'idle';
+      mw.textContent = ap ? `waiting for your approval (${ap})` : gs.length ? `working — goal round ${gs[0].round} · ${gs[0].status}` : busy ? 'working — chat running' : 'idle — ready when you are'; } }
   $('mOut').innerHTML = (s.ollama_error ? `<div class="err">${esc(s.ollama_error)}</div>` : '') + s.models.map(m => `<div class="card"><span class="ti">${esc(m.name)}</span> <span class="k">${m.gb} GB${modelHint(m.name) ? ' · ' + esc(modelHint(m.name)) : ''}</span> ${s.loaded.find(x=>x.name===m.name) ? '<span class="tag">loaded</span>' : ''} <button class="b" style="float:right" onclick="S.model='${m.name}';save();say('model set to ${m.name}','meta')">Use</button></div>`).join('');
   $('sIndex').textContent = s.index;
   $('sFolders').innerHTML = s.folders.map(f => `<div class="row"><span style="flex:1">${esc(f)}</span><button class="b" onclick='post("/api/folder",{remove:${JSON.stringify(f)}}).then(status)'>remove</button></div>`).join('') || '<div class="k">None yet.</div>';
   const m = s.mcp; $('sMcp').innerHTML = (m.connected.length ? 'Connected: ' + esc(m.connected.join(', ')) + ` · ${m.tools.length} tools` : 'None connected.') + Object.entries(m.errors).map(([k,v]) => `<div class="err">${esc(k)}: ${esc(v)}</div>`).join('');
-  $('sClaude').textContent = s.claude ? 'Claude Code is installed. Each hand-off uses your Claude plan; sign in once by running "claude" in a terminal. Turn on with /claude on.' : 'Claude Code command line not found.';
+  if (s.library_warning) $('libInfo').textContent = '⚠ ' + s.library_warning;
 }
 
 const CMDS = {
   '/help': 'show commands', '/model': 'NAME  switch model (Tab completes)', '/models': 'list installed models', '/cpu': 'run on the CPU', '/gpu': 'run on the GPU', '/auto': 'GPU only if there is room',
-  '/think': 'on|off  reasoning before answers', '/tools': 'on|off  let the model search and read', '/claude': 'on|off  allow hand-off to Claude Code', '/ctx': 'N  context length',
+  '/think': 'on|off  reasoning before answers', '/tools': 'on|off  let the model search and read', '/ctx': 'N  context length',
   '/library': 'QUERY  search the paper library', '/atlas': 'QUERY  search papers online with Paper Atlas', '/collections': 'Paper Atlas collections',
   '/add': 'PATH  add a folder to search', '/run': 'HARNESS TASK  run a multi-step harness', '/skill': 'NAME  toggle an active skill', '/level': 'lean|standard|deep|exhaustive', '/mode': 'auto|manual', '/remember': 'TEXT  teach it something', '/timer': 'WHEN PROMPT  e.g. /timer in 2h summarise new papers', '/unload': 'free the GPU', '/restart': 'restart the app (loads edited code; waits for running chats)', '/clear': 'new conversation'
 };
@@ -482,7 +581,6 @@ function cmd(line) {
     case '/cpu': case '/gpu': case '/auto': S.device = c.slice(1); save(); say(`running on ${S.device}`, 'meta'); break;
     case '/think': S.think = on(arg); save(); break;
     case '/tools': S.tools = on(arg); save(); break;
-    case '/claude': S.claude = on(arg); save(); say(S.claude ? 'Claude hand-off on: each hand-off uses your Claude plan.' : 'Claude hand-off off.', 'meta'); break;
     case '/ctx': S.ctx = arg === 'auto' || !arg ? 'auto' : String(parseInt(arg)); save(); break;
     case '/clear': history = []; logw.querySelectorAll(':scope > :not(.welcome)').forEach(x => x.remove()); break;
     case '/run': { const [h, ...t] = arg.split(' '); runHNow(h, t.join(' ')); break; }
@@ -492,7 +590,7 @@ function cmd(line) {
     case '/remember': post('/api/memory', {text:arg}).then(() => say('remembered', 'meta')); break;
     case '/timer': { const m = arg.match(/^(in \S+|\d\d:\d\d|\S+T\S+)\s+(.*)$/); if (!m) { say('usage: /timer in 2h PROMPT', 'meta'); break; }
       post('/api/tasks/add', {title:m[2].slice(0,40), when:m[1], prompt:m[2], model:S.model, options:{level:S.level}}).then(r => say(r.error || 'scheduled for ' + r.due, 'meta')); break; }
-    case '/restart': say('restarting the app…', 'meta'); post('/api/restart').then(r => { if (r.deferred) say(r.deferred, 'meta'); setTimeout(() => location.reload(), 4000); }).catch(() => setTimeout(() => location.reload(), 4000)); break;
+    case '/restart': say('restarting the app…', 'meta'); post('/api/restart').then(r => { if (r.boot_time !== undefined && window._boot === undefined) window._boot = r.boot_time; if (r.deferred) { say(r.deferred, 'meta'); waitRestart(30 * 60 * 1000, false); } else waitRestart(); }).catch(() => waitRestart()); break;
     case '/unload': post('/api/unload').then(() => { say('models unloaded', 'meta'); status(); }); break;
     case '/add': post('/api/folder', {add:arg}).then(r => { say(r.error ? `<span class="err">${esc(r.error)}</span>` : `added ${esc(arg)}; indexing`, 'meta'); status(); }); break;
     case '/library': fetch('/api/papers?q=' + encodeURIComponent(arg)).then(r => r.json()).then(ps => say(ps.slice(0,12).map(p => `[${p.id}] ${p.title} (${p.year||''})${p.pdf?' · pdf':''}`).join('\n') || 'no matches')); break;
@@ -565,7 +663,7 @@ const TURN_EVENTS = new Set(['info', 'stats', 'thinking', 'token', 'tool_call', 
 let CURRENT_TURN = null;  // i021: so an approval can relabel the footer status
 class Turn {
   constructor() { this.t0 = Date.now(); this.answer = null; this.raw = ''; this.all = ''; this.think = null; this.steps = null; this.pending = []; this.stats = []; this.nsteps = 0; this.label = 'Working';
-    this.tick = setInterval(() => { $('fBusy').innerHTML = `<span class="work">✻ ${esc(this.label)}… ${fmtS(Date.now() - this.t0)}</span>`; }, 500); }
+    this.tick = setInterval(() => { $('fBusy').innerHTML = `<span class="work">◆ ${esc(this.label)}… ${fmtS(Date.now() - this.t0)}</span>`; }, 500); }
   ev(ev) { const f = this['on_' + ev.type]; if (f) f.call(this, ev); log.scrollTop = log.scrollHeight; }
   on_info(ev) { say(esc(ev.text), 'meta'); }
   on_stats(ev) { this.stats.push(ev.text); }
@@ -615,7 +713,7 @@ logw.addEventListener('click', e => { const b = e.target.closest('.cpy, .acopy')
 
 async function send(text, harness) {
   if (atts.length) { text += '\n\n' + atts.map(a => `<attached file: ${a.name}>\n${a.text}\n</attached file>`).join('\n'); atts = []; showAtt(); }
-  busy = true; $('fBusy').innerHTML = '<span style="color:var(--accent)">✻ working… (Esc to stop)</span>';
+  busy = true; $('fBusy').innerHTML = '<span style="color:var(--accent)">◆ working… (Esc to stop)</span>';
   const cid = 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); CUR_CHAT = harness ? null : cid;
   q.placeholder = 'Working… type more instructions and press Enter: the agent reads them at its next step';
   say(/^\|.*\|\s*$/m.test(text) ? md(text) : esc(text), 'u'); history.push({role:'user', content:text});
@@ -729,12 +827,12 @@ async function paperCheck(id, btn) {  // i006: numbers/quotes in the summary vs 
 }
 async function study(ref) {  // whole-source digest as bullet points; every page is read and the count is shown
   ref = (ref || '').trim(); if (!ref) return; $('stRef').value = ref; window.scrollTo(0, 0);
-  $('stOut').innerHTML = '<div class="k">✻ reading the whole source…</div>';
+  $('stOut').innerHTML = '<div class="k">◆ reading the whole source…</div>';
   const r = await fetch('/api/study/digest', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ref, model:S.model, lang:S.lang})});
   const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
   for (;;) { const {done, value} = await rd.read(); if (done) break; buf += dec.decode(value, {stream:true});
     let i; while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); if (!line.trim()) continue; const e = JSON.parse(line);
-      if (e.type === 'info') $('stOut').innerHTML = `<div class="k">✻ ${esc(e.text)}</div>`;
+      if (e.type === 'info') $('stOut').innerHTML = `<div class="k">◆ ${esc(e.text)}</div>`;
       if (e.type === 'error') $('stOut').innerHTML = `<div class="err">${esc(e.text)}</div>`;
       if (e.type === 'digest') { const d = e.digest;
         $('stOut').innerHTML = `<div class="card"><div class="md">${md(e.markdown)}</div>
@@ -753,7 +851,7 @@ function askAbout(id) { document.querySelector('#tabs button').click(); q.value 
 
 let atLast = null;
 async function atSearch() {
-  const query = $('atQ').value.trim(); if (!query) return; $('atOut').innerHTML = '<div class="k">✻ searching…</div>';
+  const query = $('atQ').value.trim(); if (!query) return; $('atOut').innerHTML = '<div class="k">◆ searching…</div>';
   const r = await post('/api/atlas/search', {query, limit:20, from_year: +$('atYear').value || null, scope:$('atScope').value});
   if (r.error) { $('atOut').innerHTML = `<div class="err">${esc(r.error)}</div>`; return; }
   atLast = r; showPapers(r.collection_id, r.papers, r.warnings); cols();
@@ -766,7 +864,7 @@ function showPapers(cid, papers, warnings=[]) {
 }
 async function atDownload() { const ids = [...document.querySelectorAll('.atPick:checked')].map(x => x.value); if (!ids.length) return;
   $('atMsg').textContent = 'downloading…'; const r = await post('/api/atlas/download', {paper_ids:ids}); $('atMsg').textContent = r.error || JSON.stringify(r).slice(0, 600); }
-async function atAsk(cid) { const question = $('atAskQ').value.trim(); if (!question) return; $('atMsg').textContent = '✻ asking ' + S.model + ' …';
+async function atAsk(cid) { const question = $('atAskQ').value.trim(); if (!question) return; $('atMsg').textContent = '◆ asking ' + S.model + ' …';
   const r = await post('/api/atlas/ask', {collection_id:cid, question, model:S.model}); $('atMsg').textContent = r.error || (r.answer || JSON.stringify(r)).slice(0, 4000); }
 async function cols() { const cs = await (await fetch('/api/atlas/collections')).json();
   $('atCols').innerHTML = cs.map(c => `<div class="card"><span class="ti">${esc(c.query || c.name || c.id)}</span> <span class="k">${esc(c.created_at||'')} · ${c.count ?? c.paper_count ?? ''}</span> <button class="b" style="float:right" onclick="openCol('${c.id}')">Open</button></div>`).join('') || '<div class="k">None yet.</div>'; }
@@ -868,7 +966,7 @@ function apSync() {
   const n = AP_CARDS.size;
   $('approveBanner').classList.toggle('on', n > 0);
   $('apBadge').textContent = n ? ` (${n} approval${n > 1 ? 's' : ''} waiting)` : '';
-  document.title = n ? `(${n}) approval waiting — Local Research Bridge` : AP_TITLE; }
+  document.title = n ? `(${n}) approval waiting — Foliowick` : AP_TITLE; }
 function approveCard(ev) {
   say(`⏸ waiting for your approval (${esc(ev.kind)}): see the banner at the top — the job is paused, not hung`, 'meta');
   if (CURRENT_TURN) CURRENT_TURN.label = 'Waiting for your approval';
@@ -900,7 +998,7 @@ function skTog(n, on) { S.skills = on ? [...new Set([...S.skills, n])] : S.skill
 function runH(n) { const t = $('hT_' + n).value.trim(); if (!t) return; document.querySelector('#tabs button').click(); say(`harness ${esc(n)}`, 'meta'); send(t, n); }
 // knowledge graph
 let G = {nodes:[], edges:[]}, P = {}, sel = null;
-const COL = {paper:'#8fb3d9', topic:'#7fb77e', method:'#d97757', concept:'#c9a66b', dataset:'#b48ead', metric:'#88c0d0', claim:'#e06c6c', person:'#a3be8c', project:'#ebcb8b'};
+const COL = {paper:'#8fb3d9', topic:'#7fb77e', method:'#c94f42', concept:'#c9a66b', dataset:'#b48ead', metric:'#88c0d0', claim:'#e06c6c', person:'#a3be8c', project:'#ebcb8b'};
 const KG_ICON = {field:'🗂', subfield:'📁', method:'🔧', claim:'💬', paper:'📄', result:'📊', dataset:'🗃', metric:'📏'};
 function kgMode() { const g = $('kgAsGraph').checked; $('kgGraphBox').style.display = g ? '' : 'none'; $('kgOutline').style.display = g ? 'none' : ''; g ? kgLoad() : kgOut(); }
 function kgNode(n, depth) {
@@ -938,9 +1036,12 @@ function kgImport() { $('kgStats').textContent = 'importing…'; post('/api/kg/i
 // timers
 async function tLoad() { if (!HS.length) await agents(); $('tModel').innerHTML = models.map(m => `<option ${m===S.model?'selected':''}>${m}</option>`).join('');
   const r = await (await fetch('/api/tasks')).json();
-  $('tList').innerHTML = r.tasks.map(t => `<div class="card"><span class="ti">${esc(t.title)}</span> <span class="tag">${esc(t.status)}${r.running===t.id?' (running now)':''}</span> <span class="k">due ${esc(t.due)}${t.repeat_minutes?' · every '+t.repeat_minutes+' min':''} · ${esc(t.model)}${t.harness?' · harness '+esc(t.harness):''}${t.min_gpu_mb?' · GPU '+t.min_gpu_mb+' MB':''}</span>
+  $('tList').innerHTML = (r.warning ? `<div class="card" style="border-color:var(--err)"><b>⚠ Timers paused:</b> ${esc(r.warning.error)}<div class="row"><button class="b" onclick="tRecover('salvage')">Recover timers from the damaged file</button><button class="b" onclick="tRecover('empty')">Start with no timers (damaged copy kept)</button><span id="tRecoverMsg" class="k"></span></div></div>` : '') + r.tasks.map(t => `<div class="card"><span class="ti">${esc(t.title)}</span> <span class="tag">${esc(t.status)}${r.running===t.id?' (running now)':''}</span> <span class="k">due ${esc(t.due)}${t.repeat_minutes?' · every '+t.repeat_minutes+' min':''} · ${esc(t.model)}${t.harness?' · harness '+esc(t.harness):''}${t.min_gpu_mb?' · GPU '+t.min_gpu_mb+' MB':''}</span>
     <div class="su">${esc(t.prompt.slice(0,200))}</div>${t.runs.map(x => `<div class="su">${esc(x.at)} ${esc(x.status)} on ${esc(x.device)} · <a href="/api/task_result?path=${encodeURIComponent(x.result)}" target="_blank" style="color:var(--tool)">result</a></div>`).join('')}
     <div class="row">${r.running===t.id ? `<button class="b" style="border-color:var(--err)" onclick="post('/api/tasks/stop',{id:'${t.id}'}).then(()=>setTimeout(tLoad,1500))">■ Stop</button>` : `<button class="b" onclick="post('/api/tasks/run_now',{id:'${t.id}'}).then(tLoad)">Run now</button>`}<button class="b" onclick="post('/api/tasks/cancel',{id:'${t.id}'}).then(tLoad)">Delete</button></div></div>`).join('') || '<div class="k">None.</div>'; }
+async function tRecover(action) { if (action === 'empty' && !confirm('Start with no timers? The damaged file stays preserved as tasks.json.corrupt-* and can still be inspected.')) return;
+  const r = await post('/api/tasks/recover', {action});
+  $('tMsg').textContent = r.ok ? r.message : ('Error: ' + (r.error || 'recovery failed')); tLoad(); }
 async function tAdd() { const r = await post('/api/tasks/add', {title:$('tTitle').value||'task', when:$('tWhen').value||'in 1m', prompt:$('tPrompt').value, harness:$('tHarness').value, model:$('tModel').value,
   repeat_minutes:+$('tRepeat').value, min_gpu_mb:+$('tGpu').value, gpu_wait_min:+$('tWait').value, if_no_gpu:$('tNoGpu').value, unload_others:$('tUnload').checked, stop_after:$('tStop').checked,
   options:{level:S.level, approval:'manual', code:false, tools:true, skills:S.skills}});
@@ -961,7 +1062,7 @@ fetch('/api/browser/sites').then(r=>r.json()).then(c => { $('brAll').checked = c
 async function projLoad() { const ps = await (await fetch('/api/projects')).json();
   $('fProj').innerHTML = '<option value="">none</option>' + Object.keys(ps).map(n => `<option ${n===S.project?'selected':''}>${esc(n)}</option>`).join('') + '<option value="__add">+ add folder…</option>';
   $('sProj').innerHTML = Object.entries(ps).map(([n,p]) => `<div class="row"><b style="width:200px">${esc(n)}</b><span style="flex:1" class="k">${esc(p.folder)}</span><button class="b" onclick='post("/api/projects",{remove:${JSON.stringify(n)}}).then(projLoad)'>remove</button></div>`).join('') || '<div class="k">None yet.</div>'; }
-async function libLoad() { const l = await (await fetch('/api/library')).json(); $('libPath').value = l.path; $('libInfo').textContent = `${l.papers} papers, ${l.pdfs} PDFs · the agent can always read and add to this library (default ${l.default})`; }
+async function libLoad() { const l = await (await fetch('/api/library')).json(); $('libPath').value = l.path; $('libInfo').textContent = (l.warning ? '⚠ ' + l.warning + ' · ' : '') + `${l.papers} papers, ${l.pdfs} PDFs · the agent can always read and add to this library (default ${l.default})`; }
 async function libPick() { const r = await pickDir(); if (r.path) $('libPath').value = r.path; }
 async function libSave(dflt) { const r = await post('/api/library', {path: dflt ? '' : $('libPath').value.trim()}); if (r.error) say('library not changed: ' + r.error, 'err'); else say('paper library: ' + r.path, 'meta'); libLoad(); }
 libLoad();
@@ -985,7 +1086,6 @@ $('fThink').onclick = () => { S.think = !S.think; save(); };
 $('fLevel').onchange = e => { S.level = e.target.value; save(); q.focus(); }; $('fLang').onchange = e => { S.lang = e.target.value; save(); q.focus(); }; $('fMode').onchange = e => { S.approval = e.target.value; save(); say(S.approval==='auto' ? 'auto mode: edits and commands run without asking (delete, push, reset and force are still asked)' : 'manual mode: every edit and command needs your approval', 'meta'); q.focus(); };
 $('fCode').onclick = () => { S.code = !S.code; save(); if (S.code) say('code on: the model may edit files and run commands in added folders (' + S.approval + ' mode)', 'meta'); };
 $('fBrowser').onclick = () => { S.browser = !S.browser; save(); }; $('fTools').onclick = () => { S.tools = !S.tools; save(); };
-$('fClaude').onclick = () => { S.claude = !S.claude; save(); if (S.claude) say('Claude hand-off on: each hand-off uses your Claude plan.', 'meta'); };
 $('fCtx').onchange = e => { S.ctx = e.target.value; save(); q.focus(); };
 function runHNow(h, t) { if (!t) { say('usage: /run HARNESS TASK', 'meta'); return; } say(`harness ${esc(h)}`, 'meta'); send(t, h); }
 foot(); status(); setInterval(status, 15000); q.focus();
@@ -1102,7 +1202,7 @@ async function gLoad() {
   $('gModel').innerHTML = opt(S.model); $('gCritic').innerHTML = opt(S.model);
   let d; try { d = await (await fetch('/api/goals')).json(); } catch (e) { setTimeout(gLoad, 5000); return; }
   $('gOver').innerHTML = '<option value="auto">auto (fastest small model)</option>' + (d.overseers||[]).map(o => `<option value="${esc(o.model)}">${esc(o.label)}</option>`).join('');
-  $('gList').innerHTML = ((d.goals||[]).map(g => `<div class="row" style="cursor:pointer" onclick="gOpen('${g.id}')"><b style="width:130px">${esc(g.status)}</b>
+  $('gList').innerHTML = ((d.goals||[]).map(g => `<div class="row" style="cursor:pointer" onclick="gOpen('${g.id}')"><b style="width:130px" data-goal-status="${esc(g.id)}">${esc(g.status)}</b>
     <span style="flex:1">${esc(g.goal.slice(0,140))}</span><span class="k">round ${g.round} · ${g.met}/${g.checks} checks · ${esc(g.model)}</span></div>`).join('') || '<div class="k">No goals yet.</div>')
     + ((d.deleted||[]).length ? '<details><summary class="k">deleted goals (' + d.deleted.length + ')</summary>' + d.deleted.map(g => `<div class="row"><span class="k" style="flex:1">${esc(g.goal.slice(0,120))}</span><button class="b" onclick="gRestore('${g.id}')">Restore</button></div>`).join('') + '</details>' : '');
   if (gCur) gOpen(gCur);
@@ -1127,6 +1227,11 @@ function gDash(d) {  // live dashboard: only numbers the app measured or the cri
   const frac = pr.fraction == null ? null : Math.round(pr.fraction * 100);
   let h = '';
   if (g.status === 'blocked') h += `<div class="gd-alert"><b>Blocked.</b> ${esc(g.blocked_reason||'')} <button class="b" onclick="gCtl('resume')">Resume after fixing</button></div>`;
+  if (g.status === 'needs_you') h += `<div class="gd-alert"><b>Stopped to ask you.</b> ${esc(g.why||'')} <button class="b" onclick="gCtl('resume')">Resume same approach</button></div>` + gStuck(d);
+  const _jobs = Object.entries(g.jobs || {}).slice(-6).reverse();
+  if (_jobs.length) h += '<div class="k">recent jobs: ' + _jobs.map(([id, j]) =>
+    esc(id) + ' <b' + (j.status === 'crashed' ? ' style="color:var(--err)"' : '') + '>' + esc(j.status) +
+    (j.status === 'crashed' ? ' (' + esc(j.crash_kind || 'crash') + ', exit ' + esc(j.exit ?? '?') + ')' : '') + '</b>').join(' · ') + '</div>';
   if (g.pending_change) { const c = g.pending_change;
     h += `<div class="gd-alert"><b>The critic proposes a change to the goal</b> (round ${c.round}). Nothing changes unless you accept.<br>
       ${c.objective ? 'New objective: <i>' + esc(c.objective) + '</i><br>' : ''}${(c.add_criteria||[]).length ? 'Add criteria: ' + c.add_criteria.map(esc).join(' · ') + '<br>' : ''}${c.metric_target != null ? 'New target: ' + c.metric_target + '<br>' : ''}
@@ -1160,6 +1265,35 @@ function gDash(d) {  // live dashboard: only numbers the app measured or the cri
       <div class="k">tried: ${esc(x.attempt||'')}<br>result: ${esc(x.outcome||'')}<br>tasks: ${esc((x.tasks||[]).join('; ')||'-')}</div></details>`).join('');
   return h;
 }
+function gStuck(d) {  // i090: one-page summary + clear choices when a goal is stuck
+  const s = d.stuck_summary; if (!s) return '';
+  const f4 = v => v == null ? 'none recorded' : (+v).toFixed(4);
+  let h = `<div class="gd-alert"><b>Stuck summary</b> <span class="k">round ${s.round} · ${s.stall_rounds} rounds with no better score (limit ${s.stall_limit})</span><br>` +
+    `Best CV <b>${f4(s.best_cv && s.best_cv.cv)}</b>${s.best_cv ? ` (round ${s.best_cv.round}, job ${esc(s.best_cv.job||'')})` : ''} · ${s.cv_count} CV score(s) recorded<br>` +
+    `Best held-out <b>${f4(s.best_heldout)}</b> · last held-out ${f4(s.last_heldout)}${s.target != null ? ` · target above ${s.target}` : ''}<br>` +
+    `GPU hours used by jobs: <b>${s.gpu_hours}</b>${s.gpu_hours_estimated ? ' (estimated from job logs)' : ''} · crashed jobs: <b>${s.crashed_count}</b>` +
+    (s.crashed_jobs.length ? '<br>' + s.crashed_jobs.map(c => `<span class="k">${esc(c.job)} (${esc(c.kind)}, exit ${esc(c.exit ?? '?')}${c.error ? ': ' + esc(c.error.slice(0, 120)) : ''})</span>`).join('<br>') : '');
+  if (s.tried.length) h += '<br><b>Recently tried</b><br>' + s.tried.map(x =>
+    `<span class="k">r${x.r} [${esc(x.verdict||'')}] ${esc(x.what)}${x.result ? ' → ' + esc(x.result) : ''}</span>`).join('<br>');
+  h += '<br><b>Your choices</b><div class="row">' + s.choices.map(c =>
+    `<button class="b" title="${esc(c.detail)}" onclick="gStuckChoice('${c.id}')">${esc(c.label)}</button>`).join('') +
+    `<button class="b" onclick="gCtl('resume')">Resume same approach</button><button class="b" onclick="gCtl('stop')">Stop</button></div>` +
+    `<span class="k">${s.choices.map(c => esc(c.label) + ': ' + esc(c.detail)).join(' · ')}</span></div>`;
+  return h;
+}
+async function gStuckChoice(kind) {  // i090: the choice becomes the worker's instruction, then it resumes
+  const say = {new_approach: 'STUCK CHOICE (user): try a genuinely NEW approach family, not another tweak of what was tried. Say how it differs from the tried list before coding.',
+    more_data: 'STUCK CHOICE (user): get more / better DATA first (more rows, cleaner labels, new features) before more modelling. Measure the data change by CV.'};
+  if (kind === 'different_target') {
+    const v = prompt('New target (e.g. held-out above 0.75)? Only you can change the goal/checks: edit them in the goal settings below, then Resume. The worker will be told.');
+    if (!v) return;
+    await post('/api/goals/say', {id:gCur, text:'STUCK CHOICE (user): different target: ' + v + '. The user edits the checks themselves; work to the new target once the checks say so, and propose a check change if needed.'});
+    alert('Told the worker. Now edit the goal/checks below to the new target, then press Resume.');
+    return;
+  }
+  await post('/api/goals/say', {id:gCur, text:say[kind] || kind});
+  gCtl('resume');
+}
 function gMetric(m) {  // initial, best, target and every measured value; nothing interpolated or estimated
   const hs = m.history || [], W = 560, H = 150, P = 28;
   if (!hs.length) return `<div class="k">Metric ${esc(m.name)}: no measured value yet (target ${m.target ?? '?'})</div>`;
@@ -1171,7 +1305,7 @@ function gMetric(m) {  // initial, best, target and every measured value; nothin
   const last = hs[hs.length-1].value, d = m.per_round_delta || [];
   return `<h3>${esc(m.name)} <span class="k">start ${m.initial ?? '?'} · current ${last} · best ${m.best} · target ${m.target ?? '?'}${d.length ? ' · last change ' + (d[d.length-1] > 0 ? '+' : '') + d[d.length-1] : ''}${m.reached ? ' · target reached' : ''}</span></h3>
     <svg viewBox="0 0 ${W+30} ${H}" style="width:100%;max-width:640px">${line(m.target,'#5b9a5b','target')}${line(m.initial,'#888','start')}
-    <polyline points="${pts}" fill="none" stroke="#d97757" stroke-width="2"/>${hs.map((x,i)=>`<circle cx="${X(i)}" cy="${Y(x.value)}" r="3.5" fill="#d97757"><title>round ${x.round}: ${x.value}\n${x.quote}</title></circle>`).join('')}</svg>`;
+    <polyline points="${pts}" fill="none" stroke="#c94f42" stroke-width="2"/>${hs.map((x,i)=>`<circle cx="${X(i)}" cy="${Y(x.value)}" r="3.5" fill="#c94f42"><title>round ${x.round}: ${x.value}\n${x.quote}</title></circle>`).join('')}</svg>`;
 }
 async function gChange(accept) { const r = await post('/api/goals/change', {id:gCur, accept}); if (r.error) alert(r.error); gOpen(gCur); }
 function gGraph(node) {
@@ -1198,7 +1332,8 @@ function gScores(g, live) {  // score tracker (user, 2026-12-19)
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px">` +
     tile('Current held-out', f4(last && last.score), last ? `round ${last.round} · ${last.pass ? 'PASS' : 'not passing'}` : 'no check run yet') +
     tile('Best held-out', f4(bestH), target != null ? `target ${target}` : '') +
-    tile('Best CV', f4(best && best.cv), best ? `round ${best.round} · ${esc(best.job)}` : 'no CV yet') +
+    tile('Best CV', f4(Math.max(...[best && best.cv, ...cl.map(x => x.cv)].filter(v => v != null), -1) >= 0 ? Math.max(...[best && best.cv, ...cl.map(x => x.cv)].filter(v => v != null)) : null),
+         cl.length || best ? `${cl.length} CV score(s) recorded${best ? ` · best job ${esc(best.job)} r${best.round}` : ''}` : 'no CV yet') +
     tile('CV running now', job ? (runF.length ? f4(runF.reduce((a, x) => a + x.score, 0) / runF.length) : '…') : '–',
          job ? `${esc(job.job)} · ${runF.length}/5 folds` + (runF.length ? ' · ' + runF.map(x => x.score.toFixed(3)).join(' ') : '') : 'no job') + `</div>`;
   const pts = sl.map(x => ({r: x.round, v: x.score, c: '#e0a040'})).concat(cl.map(x => ({r: x.round, v: x.cv, c: '#4aa3df'})));
@@ -1274,6 +1409,7 @@ async function gOpen(id) {
   let r; try { r = await fetch('/api/goal?id=' + id); } catch (e) { gTimer = setTimeout(() => gOpen(id), 5000); return; }  // app restarting: try again
   if (!r.ok) return;
   const d = await r.json(), g = d.goal;
+  document.querySelectorAll('[data-goal-status]').forEach(el => { if (el.dataset.goalStatus === g.id) el.textContent = g.status; });  // list = detail = goal.json, never stale
   if (gEditing && (gEditing === id || gEditing === 'edit:' + id) && document.getElementById('gChecks')) return;  // keep your edits in an open form
   gData = d;
   gEditing = g.status === 'awaiting_approval' ? id : null;
@@ -1353,6 +1489,26 @@ async function gApprove() {
 }
 async function gCtl(what, comment='') { await post('/api/goals/' + what, {id:gCur, comment}); gLoad(); }
 async function gSay() { const t = $('gSay').value.trim(); if (!t) return; const r = await post('/api/goals/say', {id:gCur, text:t}); $('gSay').value = ''; $('gSay').placeholder = r.note || r.error; }
+
+// ---- Foliowick Network (i094 peer-to-peer, opt-in) ----
+async function netApi(act, body){ const r = await fetch('/api/peers/'+act,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})}); return r.json(); }
+async function netLoad(){ try{ const st = await (await fetch('/api/peers/status')).json(); netShow(st); }catch(e){ $('netMsg').textContent = String(e); } }
+function netShow(st){ $('netOn').checked = !!st.enabled;
+  $('netId').innerHTML = st.error ? esc(st.error) : ('Your identity fingerprint: <code>'+esc((st.fingerprint||'').slice(0,32))+'…</code> · '+(st.enabled?'listening on LAN port '+st.port:'network off — no ports open'));
+  const pend = st.pending||[]; $('netPending').innerHTML = pend.length ? pend.map(p=>'<div class="row"><span>'+esc(p.kind||'connect')+' from <b>'+esc(p.name||'peer')+'</b> <code>'+esc((p.peer_id||'').slice(0,16))+'…</code>'+(p.rule?' rule: '+esc(p.rule):'')+'</span><button class="b" onclick="netApprove(\''+p.id+'\',true)">Approve</button><button class="b" onclick="netApprove(\''+p.id+'\',false)">Deny</button></div>').join('') : 'None.';
+  const peers = st.peers||[]; const rules = st.sharing_rules||['messages','paper_metadata','notes','goal_status'];
+  $('netPeers').innerHTML = peers.length ? peers.map(p=>'<div style="margin:6px 0"><b>'+esc(p.name||'peer')+'</b> <code>'+esc((p.peer_id||'').slice(0,16))+'…</code> '+(p.approved?'approved':'not approved')+' '+rules.map(r=>'<label><input type="checkbox" '+(p.rules&&p.rules[r]?'checked':'')+' onchange="netRule(\''+p.peer_id+'\',\''+r+'\',this.checked)"> '+r+'</label>').join(' ')+' <button class="b" onclick="netPeer(\'disconnect\',\''+p.peer_id+'\')">Disconnect</button> <button class="b" onclick="netPeer(\'remove\',\''+p.peer_id+'\')">Remove</button></div>').join('') : 'No peers yet.';
+  $('netTo').innerHTML = peers.filter(p=>p.approved).map(p=>'<option value="'+p.peer_id+'">'+esc(p.name||p.peer_id.slice(0,12))+'</option>').join('');
+  const disc = st.discovered||[]; $('netDisc').innerHTML = disc.length ? disc.map(d=>'<div>'+esc(d.name||'Foliowick')+' <code>'+esc((d.peer_id||'').slice(0,16))+'…</code> '+esc(d.host||'')+':'+(d.port||'')+'</div>').join('') : 'None (discovery only announces name/id/port).';
+  const msgs = st.messages||[]; $('netMsgs').innerHTML = msgs.length ? msgs.slice(-50).map(m=>'<div>'+(m.direction==='out'?'→':'←')+' '+esc(m.text||'')+' <span class="k">'+new Date((m.timestamp||0)*1000).toLocaleString()+'</span></div>').join('') : 'No messages.';
+}
+async function netEnable(on){ const r = await netApi('enable',{enabled:on}); $('netMsg').textContent = r.error||(on?'Network on — LAN peers can now reach you with an invite.':'Network off — ports closed.'); netLoad(); }
+async function netInvite(){ const r = await netApi('invite',{name:$('netName').value}); if(r.error){$('netMsg').textContent=r.error;return;} $('netCode').value=r.code; $('netCode').select(); $('netMsg').textContent='Invite for '+r.host+' — single-use, 24h. Send it like a password.'; }
+async function netJoinGo(){ const r = await netApi('join',{code:$('netJoin').value}); $('netMsg').textContent = r.error||'Joined — waiting for them to approve; switch on messages both sides.'; netLoad(); }
+async function netApprove(id,ok){ const r = await netApi('approve',{id:id,ok:ok}); $('netMsg').textContent = r.error||(ok?'Approved. Now set sharing rules below — default is share nothing.':'Denied.'); netLoad(); }
+async function netRule(pid,rule,on){ const rules={}; rules[rule]=on; const r = await netApi('rules',{peer_id:pid,rules:rules}); if(r.error) $('netMsg').textContent=r.error; netLoad(); }
+async function netPeer(act,pid){ const r = await netApi(act,{peer_id:pid}); if(r.error) $('netMsg').textContent=r.error; netLoad(); }
+async function netSend(){ const r = await netApi('send',{peer_id:$('netTo').value,text:$('netText').value}); $('netMsg').textContent = r.error||'Sent encrypted.'; if(!r.error) $('netText').value=''; netLoad(); }
 </script>
 </body>
 </html>
